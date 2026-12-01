@@ -342,11 +342,11 @@ def test_loader_ignores_legacy_filenames(project_with_sources):
     loaded = p.registry.get_all()
     assert len(loaded) == 1
     assert loaded[0].meta.organelle_id == "mito_0007"
+
+
 def test_mcs_record_schema_roundtrip(project_with_sources, tmp_path):
     """A current-version MCS record round-trips with tuple field types."""
-    rec = Record(
-        data=_mcs_data(), meta=_mcs_meta(), project=project_with_sources
-    )
+    rec = Record(data=_mcs_data(), meta=_mcs_meta(), project=project_with_sources)
     file = tmp_path / "mcs.yaml"
     rec.save_yaml(file)
 
@@ -371,13 +371,16 @@ def test_load_all_rejects_old_mcs_yaml_and_lists_files(
     rec = Record(data=_mcs_data(), meta=_mcs_meta(), project=p)
 
     record_dir = p.path / "analysis" / "McsData"
-    valid_file = record_dir / "current.yaml"
+
+    # All stems must be stable hex digests, otherwise the loader skips the file
+    # as a legacy filename before it ever gets to schema validation.
+    valid_file = record_dir / f"{rec.get_hash()}.yaml"
     rec.save_yaml(valid_file)
 
     old_file = _write_record_without_schema_version(
-        rec, record_dir / "without_version.yaml"
+        rec, record_dir / f"{'a' * 64}.yaml"
     )
-    old_version_file = record_dir / "old_version.yaml"
+    old_version_file = record_dir / f"{'b' * 64}.yaml"
     old_version_file.write_text(
         valid_file.read_text().replace(
             f"schema_version: {CURRENT_MCS_SCHEMA_VERSION}",
@@ -393,5 +396,3 @@ def test_load_all_rejects_old_mcs_yaml_and_lists_files(
     assert p.registry.get_all()[0].meta == rec.meta
     assert old_file.name in caplog.text
     assert old_version_file.name in caplog.text
-
-
