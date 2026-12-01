@@ -712,6 +712,7 @@ def get_ids_execution_cell(box_dict, get_ids_box_btn, mesh_id_filter, project):
 
 @app.cell
 def _(sources):
+    # DEPRECATED
     mo.stop(len(sources) < 1, "Add a source first!")
     of_ids_source = mo.ui.text(label="Labels 1", value="*")
     of_ids_target = mo.ui.text(label="Labels 2", value="*")
@@ -749,6 +750,7 @@ def calculation_cell(
     of_run_button,
     project,
 ):
+    # DEPRECATED
     calc_status = mo.md("Select filter settings and click 'Run filter'")
     mo.stop(not of_run_button.value, "Organelle filter results")
     calc_status = mo.md("Calculating...")
@@ -770,6 +772,7 @@ def calculation_cell(
 
 @app.cell
 def table_display_cell(filtered_distance_results, of_run_button):
+    # DEPRECATED
     table_display = mo.md('Click on "Run filter" to see results here.')
     if of_run_button.value and not filtered_distance_results:
         table_display = mo.md("No results. Change filter to see results here.")
