@@ -37,6 +37,15 @@ Design notes (see docs/adr/0002-mcs-per-organelle-surface-distance.md):
   sample point ``p`` with incident face normal ``n`` is
   ``dot(n, C - p) > 0`` where ``C`` is the closest point on the partner
   surface. No global normal-sign heuristic and no mesh repair is applied.
+  Where the membranes touch (``|C - p|`` within the mesh-scale contact
+  tolerance), the closest-point direction is undefined, so the two face
+  normals must instead oppose each other. Without that rule the tangent
+  points where organelles touch get a random sign and the contact region
+  fragments into hundreds of single-leaf patches.
+- Faces too degenerate to have a meaningful normal (near-collinear
+  triangles, relative altitude below ``1e-6``) are excluded from the
+  classification; libigl normalizes every face normal, so a sliver would
+  otherwise contribute a normal made purely of rounding noise.
 - A face is counted whole when all three vertices and the centroid classify as
   member. Faces that straddle a band edge or a facing sign are midpoint
   subdivided (4 children) down to ``subdivision_depth``; each leaf is
@@ -76,6 +85,8 @@ class MeshGeometry:
         sampling_radius (float): Maximum face covering radius of the mesh.
         boundary_edges (np.ndarray): Open rim edges (one incident face),
             ``(k, 2)``; empty for a closed mesh.
+        degenerate (np.ndarray): Faces too close to collinear to have a
+            meaningful normal, ``(m,)``; excluded from the MCS classification.
     """
 
     vertices: np.ndarray
@@ -85,6 +96,7 @@ class MeshGeometry:
     face_areas: np.ndarray
     sampling_radius: float
     boundary_edges: np.ndarray
+    degenerate: np.ndarray
 
     @property
     def n_faces(self) -> int:
@@ -133,12 +145,7 @@ def sampling_radius(V: np.ndarray, F: np.ndarray) -> float:
 
     longest = np.sqrt(np.maximum(np.maximum(a2, b2), c2))
     # circumcentre inside iff the triangle is acute (right -> longest/2)
-    acute = (
-        (a2 < b2 + c2)
-        & (b2 < a2 + c2)
-        & (c2 < a2 + b2)
-        & (area2 > 0)
-    )
+    acute = (a2 < b2 + c2) & (b2 < a2 + c2) & (c2 < a2 + b2) & (area2 > 0)
     with np.errstate(divide="ignore", invalid="ignore"):
         circumradius = np.sqrt(a2 * b2 * c2) / (2.0 * area2)
     radii = np.where(acute, circumradius, longest / 2.0)
@@ -159,8 +166,10 @@ def build_mesh_geometry(mesh) -> MeshGeometry:
         MeshGeometry: Tree, normals, areas, sampling radius and rim edges.
             Empty meshes yield the same bundle with ``tree=None``.
     """
-    vertices = np.ascontiguousarray(np.asarray(mesh.vertices, dtype=np.float64))
-    faces = np.ascontiguousarray(np.asarray(mesh.faces, dtype=np.int64))
+    # Own copies: the cached geometry must not change when the source mesh is
+    # modified in place (e.g. colored for display).
+    vertices = np.array(np.asarray(mesh.vertices), dtype=np.float64, copy=True)
+    faces = np.array(np.asarray(mesh.faces), dtype=np.int64, copy=True)
     if faces.ndim != 2:
         faces = faces.reshape(-1, 3)
     n_faces = len(faces)
@@ -174,13 +183,26 @@ def build_mesh_geometry(mesh) -> MeshGeometry:
             face_areas=np.zeros(n_faces, dtype=np.float64),
             sampling_radius=0.0,
             boundary_edges=np.empty((0, 2), dtype=np.int64),
+            degenerate=np.zeros(n_faces, dtype=bool),
         )
 
-    normals = np.ascontiguousarray(igl.per_face_normals(vertices, faces))
     tri = vertices[faces]
-    face_areas = 0.5 * np.linalg.norm(
-        np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
-    )
+    edges = (tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 1], tri[:, 0] - tri[:, 2])
+    cross = np.cross(edges[0], tri[:, 2] - tri[:, 0])
+    cross_norm = np.linalg.norm(cross, axis=1)
+    face_areas = 0.5 * cross_norm
+    longest_edge = np.max([np.linalg.norm(edge, axis=1) for edge in edges], axis=0)
+
+    # A triangle whose height is less than 1e-6 of its longest edge has no
+    # meaningful normal: its cross product is dominated by rounding noise.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        relative_altitude = cross_norm / np.maximum(longest_edge, 1e-300) ** 2
+    degenerate = (cross_norm <= 0.0) | (relative_altitude < 1e-6)
+
+    normals = np.zeros((n_faces, 3), dtype=np.float64)
+    valid = ~degenerate
+    normals[valid] = cross[valid] / cross_norm[valid, None]
+    normals = np.ascontiguousarray(normals)
     boundary_edges = np.ascontiguousarray(igl.exterior_edges(faces))
 
     tree = igl.AABB()
@@ -194,14 +216,22 @@ def build_mesh_geometry(mesh) -> MeshGeometry:
         face_areas=face_areas,
         sampling_radius=sampling_radius(vertices, faces),
         boundary_edges=boundary_edges,
+        degenerate=degenerate,
     )
 
 
 def get_mesh_geometry(mesh) -> MeshGeometry:
     """Return the cached geometry for ``mesh``, building it on first use.
 
+    The cache lives in this process only. It is keyed by the trimesh object
+    (``Trimesh`` equality is identity, hashing is content based), so a
+    serialized copy in a dask worker rebuilds its own tree, while repeated
+    use of the same mesh object (all partners of one pair set) reuses one
+    AABB tree. ``clear_geometry_cache`` runs when a source invalidates its
+    meshes (clipping/compression/simplify changes).
+
     Args:
-        mesh: A ``trimesh.Trimesh`` used as the cache key (identity semantics).
+        mesh: A ``trimesh.Trimesh`` used as the cache key.
 
     Returns:
         MeshGeometry: The shared bundle for this mesh.
@@ -309,9 +339,7 @@ def _subdivision_grid(depth: int) -> _SubdivisionGrid:
         return cached
 
     # corner barycentric coordinates are integer triples summing to 2**depth
-    corners = np.array(
-        [[[1, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=np.int64
-    )
+    corners = np.array([[[1, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=np.int64)
     for _ in range(depth):
         a, b, c = corners[:, 0], corners[:, 1], corners[:, 2]
         ab, ac, bc = a + b, a + c, b + c
@@ -415,6 +443,42 @@ def _points_near_segments(
     return near
 
 
+def _contact_tolerance(geom_self: MeshGeometry, geom_partner: MeshGeometry) -> float:
+    """Distance below which a sample counts as lying on the partner surface.
+
+    At contact the closest point ``C`` on the partner coincides with the
+    sample ``p``, so the direction ``C - p`` used by the facing test is
+    undefined. The tolerance is a small fraction (0.01 %) of the larger of
+    the two meshes' sampling radii, i.e. far below one face.
+    """
+    scale = max(geom_self.sampling_radius, geom_partner.sampling_radius)
+    return 1e-4 * scale if scale > 0.0 else 0.0
+
+
+def _facing_mask(normals, deltas, distances, partner_normals, contact_eps):
+    """Whether samples face the partner surface.
+
+    Away from contact the spec's local test ``dot(n, C - p) > 0`` applies,
+    where ``C`` is the closest point on the partner. At contact
+    (``distance <= contact_eps``) ``C - p`` is numerically meaningless (it is
+    zero or tangential noise), so the partner's face normal decides: two
+    apposed surfaces face each other iff their normals oppose.
+
+    Args:
+        normals: Own face normals, broadcastable to the sample shape.
+        deltas: ``C - p`` per sample.
+        distances: ``|C - p|`` per sample.
+        partner_normals: Partner face normals at ``C``, same sample shape.
+        contact_eps: Contact tolerance in micrometres.
+
+    Returns:
+        np.ndarray: Boolean mask over the sample shape.
+    """
+    dot = np.einsum("...j,...j->...", normals, deltas)
+    opposing = np.einsum("...j,...j->...", normals, partner_normals) < 0.0
+    return np.where(distances <= contact_eps, opposing, dot > 0.0)
+
+
 def _side_components(
     geom_self: MeshGeometry,
     geom_partner: MeshGeometry,
@@ -431,31 +495,36 @@ def _side_components(
         return _SideResult(patches=[], face_to_patch=face_to_patch)
 
     # --- classify own vertex samples against the partner surface ----------
-    vertex_distances, _, vertex_closest = vertex_surface_distances(
+    vertex_distances, vertex_partner_faces, vertex_closest = vertex_surface_distances(
         geom_self, geom_partner
     )
     tri = vertices[faces]
     centroids = tri.mean(axis=1)
-    centroid_distances, centroid_partner_faces, centroid_closest = (
-        _query_closest(geom_partner, centroids)
+    centroid_distances, centroid_partner_faces, centroid_closest = _query_closest(
+        geom_partner, centroids
     )
 
     normals = geom_self.face_normals
+    partner_normals = geom_partner.face_normals
+    contact_eps = _contact_tolerance(geom_self, geom_partner)
     band_vertices = (vertex_distances >= min_distance) & (
         vertex_distances <= max_distance
     )
-    facing_vertices = (
-        np.einsum(
-            "fj,fkj->fk",
-            normals,
-            vertex_closest[faces] - vertices[faces],
-        )
-        > 0.0
+    facing_vertices = _facing_mask(
+        normals[:, None, :],
+        vertex_closest[faces] - vertices[faces],
+        vertex_distances[faces],
+        partner_normals[vertex_partner_faces[faces]],
+        contact_eps,
     )
     member_vertices = band_vertices[faces] & facing_vertices
 
-    facing_centroids = (
-        np.einsum("fj,fj->f", normals, centroid_closest - centroids) > 0.0
+    facing_centroids = _facing_mask(
+        normals,
+        centroid_closest - centroids,
+        centroid_distances,
+        partner_normals[centroid_partner_faces],
+        contact_eps,
     )
     member_centroids = (
         (centroid_distances >= min_distance)
@@ -463,8 +532,11 @@ def _side_components(
         & facing_centroids
     )
 
-    all_member = member_vertices.all(axis=1) & member_centroids
-    any_member = member_vertices.any(axis=1) | member_centroids
+    # Degenerate faces have no meaningful normal; libigl would give them a
+    # unit vector made of rounding noise, so they cannot be classified.
+    classified = ~geom_self.degenerate
+    all_member = member_vertices.all(axis=1) & member_centroids & classified
+    any_member = (member_vertices.any(axis=1) | member_centroids) & classified
     straddling = any_member & ~all_member
 
     if not np.any(all_member | straddling):
@@ -499,31 +571,27 @@ def _side_components(
     sub_member_blocks = []
     for start in range(0, len(subdivided_faces), chunk_faces):
         idx = subdivided_faces[start : start + chunk_faces]
-        points = np.einsum(
-            "lk,fkj->flj", grid.centroid_weights, tri[idx]
-        )
+        points = np.einsum("lk,fkj->flj", grid.centroid_weights, tri[idx])
         distances, partner_faces, closest = _query_closest(
             geom_partner, points.reshape(-1, 3)
         )
         distances = distances.reshape(len(idx), leaves_per_face)
         partner_faces = partner_faces.reshape(len(idx), leaves_per_face)
         closest = closest.reshape(len(idx), leaves_per_face, 3)
-        facing = (
-            np.einsum("fj,flj->fl", normals[idx], closest - points) > 0.0
+        facing = _facing_mask(
+            normals[idx][:, None, :],
+            closest - points,
+            distances,
+            partner_normals[partner_faces],
+            contact_eps,
         )
-        member = (
-            (distances >= min_distance)
-            & (distances <= max_distance)
-            & facing
-        )
+        member = (distances >= min_distance) & (distances <= max_distance) & facing
         parent_blocks.append(np.repeat(idx, leaves_per_face))
         member_blocks.append(member.reshape(-1))
         sub_member_blocks.append(member.reshape(-1))
         distance_blocks.append(distances.reshape(-1))
         area_blocks.append(
-            np.repeat(
-                geom_self.face_areas[idx] / leaves_per_face, leaves_per_face
-            )
+            np.repeat(geom_self.face_areas[idx] / leaves_per_face, leaves_per_face)
         )
         partner_face_blocks.append(partner_faces.reshape(-1))
         point_blocks.append(points.reshape(-1, 3))
@@ -561,26 +629,17 @@ def _side_components(
     incidence_nodes = []
     if n_whole:
         incidence_keys.append(edge_keys[whole_faces].reshape(-1))
-        incidence_nodes.append(
-            np.repeat(np.arange(n_whole, dtype=np.int64), 3)
-        )
+        incidence_nodes.append(np.repeat(np.arange(n_whole, dtype=np.int64), 3))
     if len(subdivided_faces) and leaves_per_face:
         sub_member = np.concatenate(sub_member_blocks)
-        touches = (
-            np.repeat(
-                grid.touches_edge[None, :, :],
-                len(subdivided_faces),
-                axis=0,
-            )
-            & sub_member.reshape(-1, leaves_per_face, 1)
-        )
+        touches = np.repeat(
+            grid.touches_edge[None, :, :],
+            len(subdivided_faces),
+            axis=0,
+        ) & sub_member.reshape(-1, leaves_per_face, 1)
         face_pos, leaf_pos, edge_pos = np.nonzero(touches)
-        incidence_keys.append(
-            edge_keys[subdivided_faces][face_pos, edge_pos]
-        )
-        incidence_nodes.append(
-            n_whole + face_pos * leaves_per_face + leaf_pos
-        )
+        incidence_keys.append(edge_keys[subdivided_faces][face_pos, edge_pos])
+        incidence_nodes.append(n_whole + face_pos * leaves_per_face + leaf_pos)
 
     if incidence_keys:
         keys = np.concatenate(incidence_keys)
@@ -624,10 +683,10 @@ def _side_components(
         rim_start = geom_self.vertices[geom_self.boundary_edges[:, 0]]
         rim_end = geom_self.vertices[geom_self.boundary_edges[:, 1]]
         member_parents = np.unique(parent[member_nodes])
-        member_vertices = np.unique(faces[member_parents])
+        member_vertex_ids = np.unique(faces[member_parents])
         vertex_near = np.zeros(len(vertices), dtype=bool)
-        vertex_near[member_vertices] = _points_near_segments(
-            vertices[member_vertices], rim_start, rim_end, max_distance
+        vertex_near[member_vertex_ids] = _points_near_segments(
+            vertices[member_vertex_ids], rim_start, rim_end, max_distance
         )
         parent_near = vertex_near[faces].any(axis=1)
 
@@ -670,9 +729,7 @@ def _finish_patches(
     finished = []
     for index, patch in enumerate(side.patches):
         partner_indices = partner.face_to_patch[patch.partner_faces]
-        partner_indices = np.unique(
-            partner_indices[partner_indices >= 0]
-        )
+        partner_indices = np.unique(partner_indices[partner_indices >= 0])
         finished.append(
             {
                 "patch_id": f"{self_id}~{partner_id}~{index}",
@@ -682,8 +739,7 @@ def _finish_patches(
                 "area": patch.area,
                 "truncated": patch.truncated,
                 "partner_patch_ids": tuple(
-                    f"{partner_id}~{self_id}~{int(i)}"
-                    for i in partner_indices
+                    f"{partner_id}~{self_id}~{int(i)}" for i in partner_indices
                 ),
             }
         )

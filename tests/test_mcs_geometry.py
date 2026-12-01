@@ -153,9 +153,7 @@ def test_vertex_surface_distances_against_empty_partner():
 def _zone_area(radius_self, radius_partner, center_distance, max_distance):
     """Analytic area of the in-band spherical zone on ``radius_self``."""
     cos_theta = (
-        center_distance**2
-        + radius_self**2
-        - (max_distance + radius_partner) ** 2
+        center_distance**2 + radius_self**2 - (max_distance + radius_partner) ** 2
     ) / (2 * center_distance * radius_self)
     cos_theta = np.clip(cos_theta, -1.0, 1.0)
     return 2 * np.pi * radius_self**2 * (1 - cos_theta)
@@ -173,18 +171,12 @@ CENTER_DISTANCE = 2 * SPHERE_RADIUS + SPHERE_GAP
 
 def test_pair_patches_sphere_area_matches_analytic_zone():
     mesh_a = icosphere(radius=SPHERE_RADIUS, center=(0, 0, 0))
-    mesh_b = icosphere(
-        radius=SPHERE_RADIUS, center=(0, 0, CENTER_DISTANCE)
-    )
+    mesh_b = icosphere(radius=SPHERE_RADIUS, center=(0, 0, CENTER_DISTANCE))
     assert len(mesh_a.vertices) > 10000
 
-    patches_a, patches_b = pair_patches(
-        "a", "b", mesh_a, mesh_b, 0.0, BAND_MAX
-    )
+    patches_a, patches_b = pair_patches("a", "b", mesh_a, mesh_b, 0.0, BAND_MAX)
 
-    expected = _zone_area(
-        SPHERE_RADIUS, SPHERE_RADIUS, CENTER_DISTANCE, BAND_MAX
-    )
+    expected = _zone_area(SPHERE_RADIUS, SPHERE_RADIUS, CENTER_DISTANCE, BAND_MAX)
     for patches, self_id in ((patches_a, "a"), (patches_b, "b")):
         assert len(patches) == 1
         patch = patches[0]
@@ -214,16 +206,12 @@ def test_subdivision_depth_trades_area_precision():
     mesh_b = icosphere(
         radius=SPHERE_RADIUS, subdivisions=3, center=(0, 0, CENTER_DISTANCE)
     )
-    expected = _zone_area(
-        SPHERE_RADIUS, SPHERE_RADIUS, CENTER_DISTANCE, BAND_MAX
-    )
+    expected = _zone_area(SPHERE_RADIUS, SPHERE_RADIUS, CENTER_DISTANCE, BAND_MAX)
 
     coarse, _ = pair_patches(
         "a", "b", mesh_a, mesh_b, 0.0, BAND_MAX, subdivision_depth=0
     )
-    fine, _ = pair_patches(
-        "a", "b", mesh_a, mesh_b, 0.0, BAND_MAX, subdivision_depth=3
-    )
+    fine, _ = pair_patches("a", "b", mesh_a, mesh_b, 0.0, BAND_MAX, subdivision_depth=3)
 
     assert len(coarse) == len(fine) == 1
     assert coarse[0]["area"] != pytest.approx(fine[0]["area"], rel=1e-9)
@@ -234,23 +222,15 @@ def test_subdivision_depth_trades_area_precision():
 
 def test_pair_patches_swap_symmetry():
     mesh_a = icosphere(radius=SPHERE_RADIUS, center=(0, 0, 0))
-    mesh_b = icosphere(
-        radius=SPHERE_RADIUS, center=(0, 0, CENTER_DISTANCE)
-    )
+    mesh_b = icosphere(radius=SPHERE_RADIUS, center=(0, 0, CENTER_DISTANCE))
 
-    patches_a, patches_b = pair_patches(
-        "a", "b", mesh_a, mesh_b, 0.0, BAND_MAX
-    )
-    swapped_b, swapped_a = pair_patches(
-        "b", "a", mesh_b, mesh_a, 0.0, BAND_MAX
-    )
+    patches_a, patches_b = pair_patches("a", "b", mesh_a, mesh_b, 0.0, BAND_MAX)
+    swapped_b, swapped_a = pair_patches("b", "a", mesh_b, mesh_a, 0.0, BAND_MAX)
 
     for forward, backward in ((patches_a, swapped_a), (patches_b, swapped_b)):
         assert len(forward) == len(backward)
         for p_fwd, p_bwd in zip(forward, backward):
-            np.testing.assert_array_equal(
-                p_fwd["faces_index"], p_bwd["faces_index"]
-            )
+            np.testing.assert_array_equal(p_fwd["faces_index"], p_bwd["faces_index"])
             np.testing.assert_allclose(p_fwd["area"], p_bwd["area"])
             np.testing.assert_allclose(
                 np.sort(p_fwd["distances"]), np.sort(p_bwd["distances"])
@@ -312,9 +292,7 @@ def test_truncated_flags_faces_touching_the_rim():
     closed_a = trimesh.creation.box((1.0, 1.0, 1.0))
     closed_b = closed_a.copy()
     closed_b.apply_translation((0.0, 0.0, 1.05))
-    closed_patches, _ = pair_patches(
-        "a", "b", closed_a, closed_b, 0.0, 0.1
-    )
+    closed_patches, _ = pair_patches("a", "b", closed_a, closed_b, 0.0, 0.1)
     assert all(not patch["truncated"] for patch in closed_patches)
 
 
@@ -324,9 +302,7 @@ def test_clipped_rim_contact_is_included_and_truncated():
 
     partner = icosphere(radius=0.05, subdivisions=2, center=(1.12, 0.0, 0.0))
 
-    patches, _ = pair_patches(
-        "clipped", "partner", hemisphere, partner, 0.0, BAND_MAX
-    )
+    patches, _ = pair_patches("clipped", "partner", hemisphere, partner, 0.0, BAND_MAX)
     assert len(patches) >= 1
     assert patches[0]["truncated"] is True
 
@@ -356,8 +332,71 @@ def test_pair_patches_does_not_call_mesh_repair(monkeypatch):
     mesh_b = icosphere(
         radius=SPHERE_RADIUS, subdivisions=2, center=(0, 0, CENTER_DISTANCE)
     )
-    patches_a, patches_b = pair_patches(
-        "a", "b", mesh_a, mesh_b, 0.0, BAND_MAX
-    )
+    patches_a, patches_b = pair_patches("a", "b", mesh_a, mesh_b, 0.0, BAND_MAX)
     assert len(patches_a) == 1
     assert len(patches_b) == 1
+
+
+# ---------------------------------------------------------------------------
+# contact (zero distance) and degenerate faces
+# ---------------------------------------------------------------------------
+
+
+def _opposing_planes(size=10.0):
+    """Two coincident planes with opposite winding (normals +z and -z)."""
+    V = np.array(
+        [
+            [-size, -size, 0.0],
+            [size, -size, 0.0],
+            [size, size, 0.0],
+            [-size, size, 0.0],
+        ]
+    )
+    F = np.array([[0, 1, 2], [0, 2, 3]])
+    upper = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    lower = trimesh.Trimesh(vertices=V, faces=F[:, ::-1], process=False)
+    return upper, lower
+
+
+def test_contact_regions_count_as_facing():
+    """Coincident apposed membranes form one patch, not a speckled set.
+
+    At zero distance the closest point equals the sample, so the sign of the
+    closest-point direction is undefined. The partner's normal decides: the
+    membranes are apposed iff their normals oppose. A strict ``dot > 0`` test
+    drops exactly the contact area and leaves random single-subface patches.
+    """
+    upper, lower = _opposing_planes()
+    patches_upper, patches_lower = pair_patches("up", "low", upper, lower, 0.0, 0.1)
+    assert len(patches_upper) == 1
+    assert len(patches_lower) == 1
+    assert patches_upper[0]["area"] == pytest.approx(upper.area, rel=1e-9)
+    assert patches_lower[0]["area"] == pytest.approx(lower.area, rel=1e-9)
+
+
+def test_same_orientation_contact_is_not_facing():
+    """Coincident surfaces with equal normals are not apposed membranes."""
+    upper, _ = _opposing_planes()
+    same = upper.copy()
+    patches_upper, patches_same = pair_patches("up", "same", upper, same, 0.0, 0.1)
+    assert patches_upper == []
+    assert patches_same == []
+
+
+def test_degenerate_faces_are_flagged_and_ignored():
+    """Collinear faces have no normal and cannot join a patch."""
+    upper, lower = _opposing_planes()
+    # a collinear triangle inserted next to the contact
+    V = np.vstack([upper.vertices, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])
+    F = np.vstack([upper.faces, [[4, 5, 6]]])
+    sliver_mesh = trimesh.Trimesh(vertices=V, faces=F, process=False)
+
+    geometry = get_mesh_geometry(sliver_mesh)
+    assert geometry.degenerate.shape == (len(F),)
+    assert geometry.degenerate[-1]
+    assert not geometry.degenerate[:-1].any()
+    np.testing.assert_array_equal(geometry.face_normals[-1], [0.0, 0.0, 0.0])
+
+    patches, _ = pair_patches("sliver", "low", sliver_mesh, lower, 0.0, 0.1)
+    painted = np.concatenate([patch["faces_index"] for patch in patches])
+    assert len(F) - 1 not in painted

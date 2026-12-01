@@ -87,6 +87,22 @@ class SkeletonData(PropertyBlock):
     std_radius: float
 
 
+def _source_cache_name(cs: dict) -> str:
+    """Cache directory of one source for the given cache settings.
+
+    A separate directory is used while ``project.debug`` is on: debug meshes
+    carry random colors and extra debug geometry, so reusing them in a normal
+    run would show strange colors and shapes.
+    """
+    name = (
+        f"cache_{cs['project_name']}/{cs['source']}/"
+        f"{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+    )
+    if cs.get("debug"):
+        name = f"{name}-debug"
+    return name
+
+
 @dataclass(frozen=True)
 class SkeletonMetaData(PropertyBlock):
     organelle_id: str
@@ -511,7 +527,7 @@ class DataSource:
         if self._cache is None:
             cs = self.project.cache_settings
             cs["source"] = self.xml_path.stem
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             self._cache = cache
         return self._cache
@@ -594,14 +610,14 @@ class DataSource:
         @delayed(pure=False)
         def _write_frag_cache_batch(key_values, cs):
             """Write multiple meshes to cache in a single operation"""
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             for key, value in key_values:
                 cache[key] = value
 
         @delayed(pure=True)
         def _get_fragment_cache(key, cs):
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             return cache[key]
 
@@ -666,20 +682,20 @@ class DataSource:
         @delayed(pure=False)
         def _write_mesh_cache_batch(key_values, cs):
             """Write multiple meshes to cache in a single operation"""
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             for key, value in key_values:
                 cache[key] = value
 
         def _write_mesh_cache(key_value, cs):
             """Write multiple meshes to cache in a single operation"""
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             cache[key_value[0]] = compute(key_value[1])[0]
 
         @delayed(pure=True)
         def _get_mesh_cache(key, cs):
-            name = f"cache_{cs['project_name']}/{cs['source']}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = _source_cache_name(cs)
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             return cache[key]
 
@@ -968,11 +984,29 @@ class DataSource:
         )
         return meshes
 
+    def clear_mcs(self):
+        """Drop the in-memory MCS patches of every instantiated organelle."""
+        self._mcs_dicts = {}
+        if self._organelles is None:
+            return
+        for organelle in self._organelles.values():
+            organelle.clear_mcs()
+
     def clear_memory_cache(self):
         """Invalidates memory caches.
         Necessary after change of compression level or clipping.
         """
         self.logger.debug(f"Resetting source {self.org_name}: {self.xml_path.name}")
+        # Organelles (and their in-memory MCS patches) are rebuilt, so cached
+        # MCS labels would otherwise claim results for stale organelles. Only
+        # invalidate for a source the project already owns: constructing a new
+        # source must not discard existing results (add_source invalidates once
+        # it has actually registered the source). Do this before dropping the
+        # organelle registry below so existing references get cleared too.
+        project = getattr(self, "project", None)
+        sources = getattr(project, "sources", {})
+        if project is not None and sources.get(self.xml_path.stem) is self:
+            project.invalidate_mcs_results()
         clear_geometry_cache()
         self._basic_geometric_properties = {}
         self._meshes = None

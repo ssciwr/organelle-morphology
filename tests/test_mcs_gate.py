@@ -34,9 +34,7 @@ def _grid_plane(extent=1.0, cells=20, z=0.0):
     """Flat triangulated square in the xy plane at height ``z``."""
     coordinates = np.linspace(-extent, extent, cells + 1)
     xx, yy = np.meshgrid(coordinates, coordinates, indexing="ij")
-    vertices = np.column_stack(
-        [xx.reshape(-1), yy.reshape(-1), np.full(xx.size, z)]
-    )
+    vertices = np.column_stack([xx.reshape(-1), yy.reshape(-1), np.full(xx.size, z)])
     faces = []
     stride = cells + 1
     for i in range(cells):
@@ -44,9 +42,7 @@ def _grid_plane(extent=1.0, cells=20, z=0.0):
             lower_left = i * stride + j
             faces.append([lower_left, lower_left + stride, lower_left + stride + 1])
             faces.append([lower_left, lower_left + stride + 1, lower_left + 1])
-    return trimesh.Trimesh(
-        vertices=vertices, faces=np.asarray(faces), process=False
-    )
+    return trimesh.Trimesh(vertices=vertices, faces=np.asarray(faces), process=False)
 
 
 class _StubSource:
@@ -91,6 +87,10 @@ class _GateOrganelle:
             mcs["partner_id"], []
         )
         entries.extend(mcs["patches"])
+
+    def clear_mcs(self, mcs_label):
+        self.mcs.pop(mcs_label, None)
+        self.mcs_dict_entries.pop(mcs_label, None)
 
     def calc_mcs_dict_entry(self, mcs_label, mcs_meta=None):
         self.mcs_dict_entries[mcs_label] = True
@@ -212,9 +212,7 @@ def test_gate_selects_small_gap_icospheres():
         patches = organelle.mcs[label][partner_id]
         assert patches
         assert all(patch["area"] > 0 for patch in patches)
-        distances = np.concatenate(
-            [patch["distances"] for patch in patches]
-        )
+        distances = np.concatenate([patch["distances"] for patch in patches])
         assert np.all(distances <= 0.1 + 1e-9)
 
 
@@ -236,14 +234,10 @@ def test_gate_keeps_one_sided_contact():
     plane = _flipped_plane()
     sphere = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
     sphere.apply_translation((0.0, 0.0, 1.002))
-    upper, lower = _pair_matrices(
-        {"plane": plane, "sphere": sphere}, max_distance=0.1
-    )
+    upper, lower = _pair_matrices({"plane": plane, "sphere": sphere}, max_distance=0.1)
     org_plane = _GateOrganelle("plane", plane)
     org_sphere = _GateOrganelle("sphere", sphere)
-    project = _GateProject(
-        [org_plane, org_sphere], upper, lower, max_distance=0.1
-    )
+    project = _GateProject([org_plane, org_sphere], upper, lower, max_distance=0.1)
 
     label = generate_mcs(project, "plane", "sphere", max_distance=0.1)
 
@@ -267,17 +261,13 @@ def test_gate_ignores_min_distance_pair_filter():
     plane = _grid_plane(extent=2.0, cells=10, z=0.0)
     sphere = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
     sphere.apply_translation((0.0, 0.0, 1.002))
-    upper, lower = _pair_matrices(
-        {"plane": plane, "sphere": sphere}, max_distance=0.1
-    )
+    upper, lower = _pair_matrices({"plane": plane, "sphere": sphere}, max_distance=0.1)
     assert upper.loc["plane", "sphere"] < 0.01  # global minimum below the band
     assert lower.loc["plane", "sphere"] <= 0.1
 
     org_plane = _GateOrganelle("plane", plane)
     org_sphere = _GateOrganelle("sphere", sphere)
-    project = _GateProject(
-        [org_plane, org_sphere], upper, lower, max_distance=0.1
-    )
+    project = _GateProject([org_plane, org_sphere], upper, lower, max_distance=0.1)
 
     label = generate_mcs(
         project, "plane", "sphere", max_distance=0.1, min_distance=0.01
@@ -287,9 +277,7 @@ def test_gate_ignores_min_distance_pair_filter():
     assert label in org_sphere.mcs
     patches = org_sphere.mcs[label]["plane"]
     assert patches
-    distances = np.concatenate(
-        [patch["distances"] for patch in patches]
-    )
+    distances = np.concatenate([patch["distances"] for patch in patches])
     assert np.all(distances >= 0.01 - 1e-9)
     assert np.all(distances <= 0.1 + 1e-9)
     # a region around distance 0.05 is part of the reported MCS
@@ -351,3 +339,77 @@ def test_get_min_dist_is_symmetric_and_returns_lower_bound():
     far = get_min_dist(("a", "b", mesh_a, mesh_b, 0.01))
     assert np.isnan(far[1])
     assert np.isfinite(far[2])
+
+
+def test_generate_mcs_reuses_results_only_for_matching_settings():
+    """A label whose '*' was stripped must not be served for another query.
+
+    ``"a*"/"b*"`` and ``"a"/"b"`` map to the same label. Reusing the first
+    run would show patches that were calculated with different filters (and,
+    since ``subdivision_depth`` was not stored, with a different refinement).
+    """
+    mesh_a, mesh_b = _icosphere_pair(gap=0.05)
+    org_a = _GateOrganelle("a", mesh_a)
+    org_b = _GateOrganelle("b", mesh_b)
+    upper, lower = _pair_matrices({"a": mesh_a, "b": mesh_b}, max_distance=0.1)
+    project = _GateProject([org_a, org_b], upper, lower, max_distance=0.1)
+
+    label = generate_mcs(project, "a*", "b*", max_distance=0.1, min_distance=0.0)
+    first = project._mcs_labels[label]
+    assert first["ids_filter_1"] == "a*"
+    assert first["subdivision_depth"] == 3
+    n_patches = len(org_a.mcs[label]["b"])
+
+    # identical settings: cached, no second run
+    assert (
+        generate_mcs(project, "a*", "b*", max_distance=0.1, min_distance=0.0) == label
+    )
+    assert len(org_a.mcs[label]["b"]) == n_patches
+
+    # same label, different depth: replace instead of reusing
+    assert (
+        generate_mcs(
+            project,
+            "a*",
+            "b*",
+            max_distance=0.1,
+            min_distance=0.0,
+            subdivision_depth=0,
+        )
+        == label
+    )
+    assert project._mcs_labels[label]["subdivision_depth"] == 0
+
+    # same label, different (unstripped) filters: replace instead of reusing
+    assert generate_mcs(project, "a", "b", max_distance=0.1, min_distance=0.0) == label
+    stored = project._mcs_labels[label]
+    assert stored["ids_filter_1"] == "a"
+    assert stored["ids_filter_2"] == "b"
+    # replaced, not appended: the same geometry yields the same patch count
+    assert len(org_a.mcs[label]["b"]) == n_patches
+    assert len(org_b.mcs[label]["a"]) == n_patches
+
+
+def test_generate_mcs_replaces_patches_after_label_reset():
+    """A wiped label registry must not make the next run append patches.
+
+    Cache invalidation clears ``_mcs_labels`` while the organelle patch lists
+    can survive (the project-level cache reset keeps organelles alive). The
+    same query then has no stored entry, so it must still replace the leftover
+    patches instead of appending a second copy.
+    """
+    mesh_a, mesh_b = _icosphere_pair(gap=0.05)
+    org_a = _GateOrganelle("a", mesh_a)
+    org_b = _GateOrganelle("b", mesh_b)
+    upper, lower = _pair_matrices({"a": mesh_a, "b": mesh_b}, max_distance=0.1)
+    project = _GateProject([org_a, org_b], upper, lower, max_distance=0.1)
+
+    label = generate_mcs(project, "a", "b", max_distance=0.1, min_distance=0.0)
+    first_ids = [patch["patch_id"] for patch in org_a.mcs[label]["b"]]
+    assert first_ids
+
+    project._mcs_labels = {}
+    assert generate_mcs(project, "a", "b", max_distance=0.1, min_distance=0.0) == label
+
+    assert [patch["patch_id"] for patch in org_a.mcs[label]["b"]] == first_ids
+    assert len(org_a.mcs[label]["b"]) == len(set(first_ids))

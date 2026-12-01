@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Optional
 
 import dask.array as da
-import matplotlib.pyplot as plt
 import numpy as np
 from dask.delayed import Delayed, delayed
 from trimesh import Trimesh
@@ -14,7 +13,7 @@ import organelle_morphology
 from organelle_morphology.records import PropertyBlock, Record
 from organelle_morphology.util import (
     bounding_box_delayed,
-    color_delayed_trimesh_faces,
+    color_delayed_trimesh_patches,
     numpy_to_python,
     reset_color_delayed,
 )
@@ -111,9 +110,7 @@ def _distance_stats(distances, sample_areas):
     """
     distances = np.asarray(distances, dtype=np.float64)
     weights = (
-        np.asarray(sample_areas, dtype=np.float64)
-        if sample_areas is not None
-        else None
+        np.asarray(sample_areas, dtype=np.float64) if sample_areas is not None else None
     )
     if distances.size == 0:
         return np.nan, np.nan
@@ -237,30 +234,46 @@ class Organelle:
         return self.source.meshes[self.label]
 
     def get_mesh_mcs_colored(self, mcs_label=None) -> Delayed:
-        """Get mcs colored delayed meshes"""
-        cm = plt.get_cmap("tab20")
-        colored = self.mesh
-        colored = reset_color_delayed(colored)
+        """Get this organelle's mesh colored by its MCS patches.
+
+        Every patch of ``mcs_label`` gets its own color from a qualitative
+        palette (adjacent patches are kept apart by greedy edge coloring).
+        Colors are applied per face and the display copy has its vertices
+        split per face, so the patches stay crisp both in interactive viewers
+        and after glTF export, where per-face colors do not exist. The cached
+        source mesh is never modified. Patches that cover only a tiny corner
+        of their parent faces are not drawn: painting a whole face for them
+        would drown the view in speckles (analysis still counts them).
+
+        Args:
+            mcs_label: The MCS run to display. Defaults to the most recently
+                computed label if omitted.
+
+        Returns:
+            Delayed: A display mesh with the background and patch face colors.
+        """
+        colored = reset_color_delayed(self.mesh)
         if mcs_label is None:
             labels = list(self.source.project.mcs_labels)
             if len(labels) == 0:
                 self.logger.warning("No mcs data, first run project.search_mcs")
                 return colored
-            mcs_label = labels[0]
+            # Most recently computed run, not the first one ever stored.
+            mcs_label = labels[-1]
 
         if mcs_partners_dict := self.mcs.get(mcs_label):
-            i = 0
+            faces_per_patch = []
+            patch_areas = []
             for patches in mcs_partners_dict.values():
                 for patch in patches:
                     faces = np.asarray(patch["faces_index"], dtype=np.int64)
-                    if faces.size == 0:
-                        continue
-                    colored = color_delayed_trimesh_faces(
-                        colored,
-                        faces,
-                        [c * 255 for c in cm(i % 20)],
-                    )
-                    i += 1
+                    if faces.size:
+                        faces_per_patch.append(faces)
+                        patch_areas.append(float(patch["area"]))
+            if faces_per_patch:
+                colored = color_delayed_trimesh_patches(
+                    colored, faces_per_patch, patch_areas
+                )
         return colored
 
     @property
@@ -323,6 +336,10 @@ class Organelle:
         if not patches:
             return
 
+        # The source caches per-label MCS dicts (`source.mcs_dicts`); drop the
+        # caches so they cannot serve patches from before this update.
+        self.source._mcs_dicts = {}
+
         entries = self._mcs[mcs_label][mcs_target]
         for patch in patches:
             entries.append(
@@ -338,16 +355,22 @@ class Organelle:
                 }
             )
 
-    def clear_mcs(self, mcs_label):
-        """Drop this organelle's in-memory MCS patches for ``mcs_label``.
+    def clear_mcs(self, mcs_label=None):
+        """Drop this organelle's in-memory MCS patches.
 
         Used by the overwrite path before recomputing a label so that repeated
-        runs replace their previous results instead of appending to them.
+        runs replace their previous results instead of appending to them, and
+        by project-level invalidation when the underlying meshes change.
 
         Args:
-            mcs_label (str): label of the MCS run to discard.
+            mcs_label (str, optional): label of the MCS run to discard.
+                Defaults to None, which drops every label.
         """
-        self._mcs.pop(mcs_label, None)
+        if mcs_label is None:
+            self._mcs.clear()
+        else:
+            self._mcs.pop(mcs_label, None)
+        self.source._mcs_dicts = {}
 
     def calc_mcs_dict_entry(self, mcs_label, mcs_meta=None):
         """Aggregate this organelle's patches for ``mcs_label`` into a record.
@@ -378,9 +401,7 @@ class Organelle:
         partner_patches = []
         for partner, patches in self.mcs[mcs_label].items():
             usable = [
-                patch
-                for patch in patches
-                if len(np.asarray(patch["distances"])) > 0
+                patch for patch in patches if len(np.asarray(patch["distances"])) > 0
             ]
             if usable:
                 partner_patches.append((partner, usable))
@@ -401,12 +422,8 @@ class Organelle:
             _distance_stats(patch["distances"], patch.get("sample_areas"))
             for patch in patches
         ]
-        patch_means = np.array(
-            [mean for mean, _ in patch_stats], dtype=np.float64
-        )
-        patch_stds = np.array(
-            [std for _, std in patch_stats], dtype=np.float64
-        )
+        patch_means = np.array([mean for mean, _ in patch_stats], dtype=np.float64)
+        patch_stds = np.array([std for _, std in patch_stats], dtype=np.float64)
         patch_min = np.array(
             [np.min(patch["distances"]) for patch in patches], dtype=np.float64
         )

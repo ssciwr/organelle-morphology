@@ -460,6 +460,26 @@ def generate_distance_matrix(
     return cache["distance_matrix"]
 
 
+def _all_organelles(project):
+    """Every instantiated organelle, including blacklisted ones.
+
+    ``project.organelles`` applies the permanent blacklist, but a blacklisted
+    organelle can still carry patches from an earlier run and would show them
+    again once un-blacklisted, so the overwrite path must clear those too.
+    """
+    sources = getattr(project, "sources", None)
+    if not sources:
+        yield from getattr(project, "organelles", [])
+        return
+    seen = set()
+    for source in sources.values():
+        source.instantiate_organelles()
+        for organelle in source._organelles.values():
+            if organelle.id not in seen:
+                seen.add(organelle.id)
+                yield organelle
+
+
 def generate_mcs(
     project,
     ids_filter_1: str,
@@ -501,16 +521,38 @@ def generate_mcs(
     label_1 = ids_filter_1.replace("*", "")
     label_2 = ids_filter_2.replace("*", "")
     mcs_label = f"{min_distance}-{max_distance},{label_1}-{label_2}"
-    if project._mcs_labels.get(mcs_label) and not overwrite:
+
+    # The label drops the '*' wildcards, so distinct filters (e.g. "mito*" and
+    # "mito") can map to the same label. Reuse a result only when the stored
+    # run used the same settings; otherwise recompute and replace it, never
+    # show patches from an older, different query.
+    stored = project._mcs_labels.get(mcs_label)
+    settings_match = stored is not None and all(
+        stored.get(key) == value
+        for key, value in (
+            ("ids_filter_1", ids_filter_1),
+            ("ids_filter_2", ids_filter_2),
+            ("min_distance", min_distance),
+            ("max_distance", max_distance),
+            ("subdivision_depth", subdivision_depth),
+        )
+    )
+    if settings_match and not overwrite:
         return mcs_label
-    if overwrite:
-        # Replace, never append: drop every organelle's in-memory patches for
-        # this label and unregister its aggregate records before recomputing.
-        for organelle in project.organelles:
-            organelle.clear_mcs(mcs_label)
-        for record in list(project.registry.get_by_type("McsData")):
+
+    # Reaching this point means the result is missing or was computed with
+    # different settings. Replace, never append: drop every organelle's
+    # in-memory patches for this label and unregister its aggregate records
+    # before recomputing. A cache invalidation clears ``_mcs_labels`` without
+    # touching the patches, so this must not depend on ``stored`` being set.
+    for organelle in _all_organelles(project):
+        organelle.clear_mcs(mcs_label)
+    project._mcs_labels.pop(mcs_label, None)
+    registry = getattr(project, "registry", None)
+    if registry is not None:
+        for record in list(registry.get_by_type("McsData")):
             if record.meta.mcs_label == mcs_label:
-                project.registry.clear_record(record)
+                registry.clear_record(record)
     mcs_meta = {
         "ids_filter_1": ids_filter_1,
         "ids_filter_2": ids_filter_2,
@@ -550,9 +592,7 @@ def generate_mcs(
     project.logger.info(f"Found {len(pairs)} pairs of organelles to calculate MCS")
 
     needed_ids = {org_id for pair in pairs for org_id in pair}
-    meshes = {
-        org_id: project.get_organelles(org_id)[0].mesh for org_id in needed_ids
-    }
+    meshes = {org_id: project.get_organelles(org_id)[0].mesh for org_id in needed_ids}
 
     tasks = {}
     for id_1, id_2 in pairs:
@@ -606,6 +646,9 @@ def generate_mcs(
     project._mcs_labels[mcs_label] = {
         "max_distance": max_distance,
         "min_distance": min_distance,
+        "ids_filter_1": ids_filter_1,
+        "ids_filter_2": ids_filter_2,
+        "subdivision_depth": subdivision_depth,
         "organelles": org_ids,
     }
 

@@ -20,9 +20,7 @@ class _StubSource:
     def __init__(self, project, label, volume=10.0, surface=20.0, mesh=None):
         self.project = project
         self.xml_path = project.path / "stub_source.xml"
-        self.mesh_properties = {
-            label: SimpleNamespace(volume=volume, area=surface)
-        }
+        self.mesh_properties = {label: SimpleNamespace(volume=volume, area=surface)}
         self.meshes = {label: delayed(mesh)} if mesh is not None else {}
 
 
@@ -85,8 +83,7 @@ def _mcs_record(project, organelle_id, mcs_label):
     records = [
         rec
         for rec in project.registry.get_by_type("McsData")
-        if rec.meta.organelle_id == organelle_id
-        and rec.meta.mcs_label == mcs_label
+        if rec.meta.organelle_id == organelle_id and rec.meta.mcs_label == mcs_label
     ]
     assert len(records) == 1
     return records[0]
@@ -129,16 +126,16 @@ def test_get_mesh_mcs_colored(project_with_sources):
     project_with_sources.search_mcs(10)
     o = project_with_sources.get_organelles("mito_0015")[0]
     label = next(iter(o.mcs))
-    n_partners = len(o.mcs[label])
     n_patches = sum(len(patches) for patches in o.mcs[label].values())
     mesh = o.get_mesh_mcs_colored(label).compute()
     n_colors = np.unique(mesh.visual.vertex_colors, axis=0).shape[0]
-    # At least the background plus one colour per partner; at most one colour
-    # per patch. Shared boundary vertices can overwrite a patch colour, so the
-    # exact count is bounded rather than fixed. The per-patch behaviour itself
-    # is pinned by test_get_mesh_mcs_colored_uses_one_color_per_patch.
-    assert n_partners + 1 <= n_colors <= n_patches + 1
-    assert n_colors > n_partners
+    # The background plus at most one colour per patch. Patches can claim the
+    # same parent face (several partners at a wide band, or adjacent patches
+    # on one side), and only one colour fits on a face; non-adjacent patches
+    # may also share a palette entry. The per-patch behaviour itself is
+    # pinned by test_get_mesh_mcs_colored_uses_one_color_per_patch and
+    # test_get_mesh_mcs_colored_keeps_patch_faces_crisp.
+    assert 2 <= n_colors <= n_patches + 1
 
 
 def test_get_mesh_mcs_colored_missing(project_with_sources):
@@ -187,6 +184,123 @@ def test_get_mesh_mcs_colored_uses_one_color_per_patch(project):
     assert not np.array_equal(
         colored.visual.vertex_colors[0], colored.visual.vertex_colors[3]
     )
+
+
+def _two_triangle_mesh():
+    """Two triangles sharing the edge 1-2."""
+    return trimesh.Trimesh(
+        vertices=[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        faces=[[0, 1, 2], [0, 2, 3]],
+        process=False,
+    )
+
+
+def test_get_mesh_mcs_colored_keeps_patch_faces_crisp(project):
+    """A patch face is colored per face; its neighbours stay background.
+
+    Coloring the vertices of the patch face would also color the whole
+    neighbouring triangle, which shares vertices 0 and 2 with it (the old
+    behaviour made patches bleed into every adjacent face and appear as
+    gradients after glTF export).
+    """
+    source = _StubSource(project, label=7, mesh=_two_triangle_mesh())
+    org = Mitochondrium(source=source, label=7)
+    label = "0.0-0.1,-"
+    partner = "er_0001"
+    meta = _mcs_meta(label)
+    org.add_mcs(
+        _mcs_dict(
+            label,
+            org.id,
+            partner,
+            [_patch(org.id, partner, 0, [0.01], 1.0)],
+        ),
+        meta,
+    )
+    patch = org.mcs[label][partner][0]
+    patch["faces_index"] = np.array([0], dtype=np.int64)
+
+    colored = org.get_mesh_mcs_colored(label).compute()
+    assert colored.visual.kind == "face"
+    face_colors = np.asarray(colored.visual.face_colors)
+    background = np.array([100, 100, 100, 255], dtype=np.uint8)
+    assert not np.array_equal(face_colors[0], background)
+    np.testing.assert_array_equal(face_colors[1], background)
+    # per-face colors survive glTF: every face has its own vertices
+    assert len(colored.vertices) == 3 * len(colored.faces)
+    for face in colored.faces:
+        assert np.unique(colored.visual.vertex_colors[face], axis=0).shape[0] == 1
+
+
+def test_adjacent_patches_get_different_colors(project):
+    """Edge-adjacent patches must not share a palette color."""
+    source = _StubSource(project, label=7, mesh=_two_triangle_mesh())
+    org = Mitochondrium(source=source, label=7)
+    label = "0.0-0.1,-"
+    partner = "er_0001"
+    meta = _mcs_meta(label)
+    org.add_mcs(
+        _mcs_dict(
+            label,
+            org.id,
+            partner,
+            [
+                _patch(org.id, partner, 0, [0.01], 1.0),
+                _patch(org.id, partner, 1, [0.02], 1.0),
+            ],
+        ),
+        meta,
+    )
+    for index in (0, 1):
+        org.mcs[label][partner][index]["faces_index"] = np.array([index])
+
+    colored = org.get_mesh_mcs_colored(label).compute()
+    face_colors = np.asarray(colored.visual.face_colors)
+    assert not np.array_equal(face_colors[0], face_colors[1])
+
+
+def test_get_mesh_mcs_colored_does_not_mutate_cached_mesh(project):
+    """Coloring is a display copy; the cached source mesh stays untouched."""
+    source = _StubSource(project, label=7, mesh=_two_triangle_mesh())
+    org = Mitochondrium(source=source, label=7)
+    label = "0.0-0.1,-"
+    partner = "er_0001"
+    meta = _mcs_meta(label)
+    org.add_mcs(
+        _mcs_dict(
+            label,
+            org.id,
+            partner,
+            [_patch(org.id, partner, 0, [0.01], 1.0)],
+        ),
+        meta,
+    )
+    org.mcs[label][partner][0]["faces_index"] = np.array([0], dtype=np.int64)
+
+    before = org.mesh.compute().visual.kind
+    org.get_mesh_mcs_colored(label).compute()
+    after = org.mesh.compute().visual.kind
+    assert before is None
+    assert after is None
+
+
+def test_patch_palette_has_no_greys():
+    """tab20 contains two greys; patches on the grey body must stay visible."""
+    from organelle_morphology.util import patch_palette
+
+    palette = patch_palette().astype(np.float64) / 255.0
+    high = palette[:, :3].max(axis=1)
+    low = palette[:, :3].min(axis=1)
+    saturation = np.where(high > 0.0, (high - low) / np.maximum(high, 1e-12), 0.0)
+    assert len(palette) >= 18
+    assert np.all(saturation >= 0.35)
+    # no near-grey entry like tab20's (127, 127, 127)
+    assert np.all(high > low)
 
 
 def test_get_metadata(project_with_sources):
@@ -339,7 +453,9 @@ def test_calc_mcs_dict_entry_area_weights_within_patch(project):
 
     data = _mcs_record(project, org.id, label).data
     expected_mean = float(np.average(distances, weights=sample_areas))
-    expected_var = float(np.average((distances - expected_mean) ** 2, weights=sample_areas))
+    expected_var = float(
+        np.average((distances - expected_mean) ** 2, weights=sample_areas)
+    )
     assert expected_mean == pytest.approx(0.026)
     assert data.mean_dist == pytest.approx(expected_mean)
     assert data.std_dist == pytest.approx(np.sqrt(expected_var))
@@ -416,9 +532,7 @@ def test_u_case_patch_counts_per_side(project):
     sphere = icosphere(radius=1.0, center=(0, 0, 0))
     u_mesh = deep_u_mesh()
 
-    sphere_patches, u_patches = pair_patches(
-        "sphere", "u", sphere, u_mesh, 0.0, 0.1
-    )
+    sphere_patches, u_patches = pair_patches("sphere", "u", sphere, u_mesh, 0.0, 0.1)
     assert len(sphere_patches) == 1
     assert len(u_patches) == 2
 
@@ -427,9 +541,7 @@ def test_u_case_patch_counts_per_side(project):
     sphere_org = _make_organelle(project, label=1)
     u_org = _make_organelle(project, label=2)
 
-    sphere_org.add_mcs(
-        _mcs_dict(label, sphere_org.id, u_org.id, sphere_patches), meta
-    )
+    sphere_org.add_mcs(_mcs_dict(label, sphere_org.id, u_org.id, sphere_patches), meta)
     u_org.add_mcs(_mcs_dict(label, u_org.id, sphere_org.id, u_patches), meta)
     sphere_org.calc_mcs_dict_entry(label, meta)
     u_org.calc_mcs_dict_entry(label, meta)
@@ -443,6 +555,4 @@ def test_u_case_patch_counts_per_side(project):
     assert sphere_data.total_area == pytest.approx(
         sum(p["area"] for p in sphere_patches)
     )
-    assert u_data.total_area == pytest.approx(
-        sum(p["area"] for p in u_patches)
-    )
+    assert u_data.total_area == pytest.approx(sum(p["area"] for p in u_patches))

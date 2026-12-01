@@ -337,6 +337,38 @@ def test_search_mcs_overwrite_replaces_instead_of_appending(project_with_sources
         assert org.id not in record.data.partners
 
 
+def test_search_mcs_after_cache_clear_replaces_records(project_with_sources):
+    """A cache reset drops labels; the next run must replace stale records.
+
+    Record equality ignores data, so a recomputed record with the same metadata
+    would otherwise be rejected as a duplicate and the old aggregates would
+    survive next to the fresh patches.
+    """
+    p = project_with_sources
+    p.simplify = 0.0
+    label = p.search_mcs(90)
+
+    org = p.get_organelles("mito_0007")[0]
+    first_ids = _patch_ids(org, label)
+    first = _mcs_record(p, org.id, label).data
+    first_records = len(p.registry.get_by_type("McsData"))
+
+    p.clear_memory_cache()
+    assert label not in p.mcs_labels
+    assert label not in org.mcs
+
+    assert p.search_mcs(90) == label
+
+    assert _patch_ids(org, label) == first_ids
+    record = _mcs_record(p, org.id, label).data
+    assert record.n_contacts == first.n_contacts
+    assert record.total_area == pytest.approx(first.total_area)
+    records = p.registry.get_by_type("McsData")
+    assert len(records) == first_records
+    keys = [(rec.meta.mcs_label, rec.meta.organelle_id) for rec in records]
+    assert len(keys) == len(set(keys))
+
+
 def test_calc_mcs_delayed_patch_shape():
     """The delayed side result carries the per-patch records for add_mcs."""
     mesh_a = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
