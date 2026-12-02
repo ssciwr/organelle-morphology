@@ -5,10 +5,11 @@ import pandas as pd
 
 from organelle_morphology.records import Record
 from organelle_morphology.skeleton_analysis import (
-    SkeletonMetaData,
-    SkeletonData,
     Skeleton_Analysis,
+    SkeletonData,
+    SkeletonMetaData,
 )
+from organelle_morphology.source import _clean_up_skeleton
 
 
 def _make_skeleton_record(
@@ -216,7 +217,7 @@ def test_get_dataframe_with_optional_fields(project_with_sources):
     record = _make_skeleton_record(
         project_with_sources,
         organelle_id="mito_0002",
-        method="vertex_cluster",
+        method="vertex_clusters",
         waves=10,
         step_size=5,
         epsilon=0.01,
@@ -240,7 +241,7 @@ def test_get_dataframe_multiple_records(project_with_sources):
     record2 = _make_skeleton_record(
         project_with_sources,
         organelle_id="mito_0002",
-        method="vertex_cluster",
+        method="vertex_clusters",
         theta=90.0,
         waves=20,
         step_size=10,
@@ -261,7 +262,51 @@ def test_get_dataframe_multiple_records(project_with_sources):
     assert mito_0001["theta"] == 45.0
 
     mito_0002 = df[df["organelle_id"] == "mito_0002"].iloc[0]
-    assert mito_0002["method"] == "vertex_cluster"
+    assert mito_0002["method"] == "vertex_clusters"
     assert mito_0002["theta"] == 90.0
     assert mito_0002["waves"] == 20
     assert mito_0002["step_size"] == 10
+
+
+def test_skeletonize_creates_skeleton_records(project_with_sources):
+    """Skeletonization must register records, not only in-memory skeletons."""
+    project_with_sources.skeletonize_wavefront(ids="mito_0001")
+
+    records = project_with_sources.registry.get_by_type("SkeletonData")
+    assert len(records) == 1
+    record = records[0]
+    assert record.meta.organelle_id == "mito_0001"
+    assert record.meta.method == "wavefront"
+    assert record.data.num_nodes > 0
+    assert record.data.total_length > 0
+
+    stats = Skeleton_Analysis(project_with_sources)
+    df = stats.get_dataframe()
+    assert not df.empty
+    assert df.iloc[0]["num_nodes"] == record.data.num_nodes
+    assert not stats.get_summary_dataframe(df).empty
+
+
+def test_clean_up_skeleton_falls_back_without_optional_dependency(mocker):
+    """A missing optional cleanup dependency still yields a usable skeleton."""
+    skeleton = object()
+    mocker.patch(
+        "skeletor.post.clean_up",
+        side_effect=ModuleNotFoundError("requires ncollpyde"),
+    )
+    fallback = mocker.patch(
+        "skeletor.post.postprocessing.drop_parallel_twigs",
+        return_value=None,
+    )
+
+    message = _clean_up_skeleton(skeleton, theta=0.4)
+
+    assert "cleanup skipped" in message
+    fallback.assert_called_once_with(skeleton, theta=0.4, inplace=True)
+
+
+def test_clean_up_skeleton_success_reports_nothing(mocker):
+    skeleton = object()
+    mocker.patch("skeletor.post.clean_up", return_value=None)
+
+    assert _clean_up_skeleton(skeleton, theta=0.4) == ""
