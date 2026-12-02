@@ -1,7 +1,7 @@
 # 01 — Stable record filenames + ignore old files
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Blocked by: —
 
 Spec: `.scratch/stable-record-hashes/spec.md` (source: GitHub issue #7).
