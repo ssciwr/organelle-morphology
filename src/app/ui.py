@@ -1,11 +1,10 @@
 import marimo
 
-__generated_with = "0.25.1"
+__generated_with = "0.26.0"
 app = marimo.App(
     width="medium",
     app_title="Organelle Morphology",
     layout_file="layouts/ui.grid.json",
-    auto_download=["html"],
 )
 
 with app.setup:
@@ -17,7 +16,7 @@ with app.setup:
     from dask.base import compute
     import pandas as pd
     import traceback
-    from organelle_morphology.analysis import Misc_Analysis
+    from organelle_morphology.analysis import Misc_Analysis, column_display_name
     from organelle_morphology.mcs_analysis import Mcs_Analysis
     from organelle_morphology.profile_calculations import ProfileCalculator
     import matplotlib.pyplot as plt
@@ -26,16 +25,16 @@ with app.setup:
     from organelle_morphology.skeleton_analysis import Skeleton_Analysis
     from organelle_morphology.curvature_analysis import CurvatureAnalysis
     from collections import defaultdict
+    import webbrowser
 
 
 @app.cell
-def _(webbrowser):
+def _():
     DOCS_URL = "https://ssciwr.github.io/organelle-morphology/usage/"
     button_open_docs = mo.ui.button(
         label="Open Docs", on_click=lambda _: webbrowser.open_new_tab(DOCS_URL)
     )
     mo.md(f"# Organelle Morphology {button_open_docs}")
-    return
 
 
 @app.cell
@@ -90,7 +89,6 @@ def _(project, project_load_records_button):
 
     project.registry.load_all_from_yaml()
     mo.md(f"Number of records loaded: {len(project.registry.get_all())}")
-    return
 
 
 @app.cell
@@ -231,13 +229,10 @@ def _(change_settings_button, project):
         f"<br>Clipping: <b>{project.clipping}</b>"
         f"<br>Mesh simplification: <b>{project.simplify}</b>"
     )
-    return
 
 
 @app.cell
 def _(project):
-    import webbrowser
-
     def open_url_in_new_tab(url):
         try:
             webbrowser.open_new_tab(url)
@@ -256,7 +251,6 @@ def _(project):
     )
 
     mo.hstack([show_dashboard_button, reset_client_button], justify="center")
-    return (webbrowser,)
 
 
 @app.cell
@@ -269,7 +263,6 @@ def _(project):
         width="100%",
         height="900px",
     )
-    return
 
 
 @app.cell
@@ -353,7 +346,8 @@ def _(change_settings_button, project, sources):
             color_indiv_check,
             mo.md(f"{mcs_checkbox} (Resolution: {project.resolution}) [$um$]"),
             mo.md(
-                f"{mcs_min_ui}[$um$]<br>{mcs_max_ui}[$um$]<br>{mcs_filter_1_ui}<br>{mcs_filter_2_ui}"
+                f"{mcs_min_ui}[$um$]<br>{mcs_max_ui}[$um$]<br>"
+                f"{mcs_filter_1_ui}<br>{mcs_filter_2_ui}"
             ),
             mo.md(
                 f"Show helper box {box_dict['box_checkbox']}<br>"
@@ -387,6 +381,8 @@ def _(change_settings_button, project, sources):
         highlight_filter,
         log_check,
         mcs_checkbox,
+        mcs_filter_1_ui,
+        mcs_filter_2_ui,
         mcs_max_ui,
         mcs_min_ui,
         mesh_export_name_ui,
@@ -411,6 +407,8 @@ def show_mesh(
     highlight_filter,
     log_check,
     mcs_checkbox,
+    mcs_filter_1_ui,
+    mcs_filter_2_ui,
     mcs_max_ui,
     mcs_min_ui,
     mesh_export_name_ui,
@@ -449,6 +447,10 @@ def show_mesh(
     mcs_min = None
     mcs_max = None
     if mcs_checkbox.value:
+        # The view has its own band and filters so it can preview a different
+        # MCS without recalculating. Identical values reuse the matching
+        # existing run (search_mcs checks the stored settings) instead of
+        # silently showing an older label.
         mcs_min = mcs_min_ui.value
         mcs_max = mcs_max_ui.value
 
@@ -463,6 +465,8 @@ def show_mesh(
         color_instances=color_indiv_check.value,
         mcs_min=mcs_min,
         mcs_max=mcs_max,
+        mcs_ids_filter_1=mcs_filter_1_ui.value,
+        mcs_ids_filter_2=mcs_filter_2_ui.value,
         rot_axis=mesh_rot_axis_ui.value,
         rot_angle=mesh_rot_angle_ui.value,
         volume=color_volume_ui.value,
@@ -472,7 +476,6 @@ def show_mesh(
     if popout_viewer_check.value:
         viewer = "gl"
     scene.show(viewer=viewer)
-    return
 
 
 @app.cell
@@ -505,14 +508,12 @@ def set_volume_cutoff(project):
 def calc_blacklist_vol(project, volume_cutoff_ui, volume_to_bl_button):
     mo.stop(not volume_to_bl_button.value, "Blacklist by volume backend")
     project.blacklist_by_volume(volume_cutoff_ui.value)
-    return
 
 
 @app.cell
 def calc_blacklist_id(blacklist_id_button, blacklist_id_ui, project):
     mo.stop(not blacklist_id_button.value, "Blacklist by id backend")
     project.blacklist_by_id(blacklist_id_ui.value)
-    return
 
 
 @app.cell
@@ -530,7 +531,6 @@ def show_blacklist(
         "<h2>Blacklisted Organelles</h2>"
         f"Blocked: {len(project.permanent_blacklist)} Remaining: {len(project.organelles)}<br>"
     )
-    return
 
 
 @app.cell
@@ -586,7 +586,6 @@ def skeleton_progress(project, run_skeleton_button, skel_form):
         elif form["method"] == "vertex cluster":
             settings.pop("waves")
             project.skeletonize_vertex_clusters(**settings)
-    return
 
 
 @app.cell
@@ -603,7 +602,6 @@ def _(project, record_counts, skel_analysis):
         }
     )
     mo.vstack([mo.md("## Skeletonization Statistics"), _df])
-    return
 
 
 @app.cell
@@ -638,7 +636,6 @@ def _(cache_info_button, project):
     mo.stop(not cache_info_button.value, "Cache information")
     with mo.redirect_stderr():
         project.get_caches()
-    return
 
 
 @app.cell
@@ -711,11 +708,11 @@ def get_ids_execution_cell(box_dict, get_ids_box_btn, mesh_id_filter, project):
     )
 
     output_display_get_ids
-    return
 
 
 @app.cell
 def _(sources):
+    # DEPRECATED
     mo.stop(len(sources) < 1, "Add a source first!")
     of_ids_source = mo.ui.text(label="Labels 1", value="*")
     of_ids_target = mo.ui.text(label="Labels 2", value="*")
@@ -753,6 +750,7 @@ def calculation_cell(
     of_run_button,
     project,
 ):
+    # DEPRECATED
     calc_status = mo.md("Select filter settings and click 'Run filter'")
     mo.stop(not of_run_button.value, "Organelle filter results")
     calc_status = mo.md("Calculating...")
@@ -774,6 +772,7 @@ def calculation_cell(
 
 @app.cell
 def table_display_cell(filtered_distance_results, of_run_button):
+    # DEPRECATED
     table_display = mo.md('Click on "Run filter" to see results here.')
     if of_run_button.value and not filtered_distance_results:
         table_display = mo.md("No results. Change filter to see results here.")
@@ -782,7 +781,6 @@ def table_display_cell(filtered_distance_results, of_run_button):
             filtered_distance_results, orient="index"
         )
     table_display
-    return
 
 
 @app.cell
@@ -858,7 +856,6 @@ def mcs_execute_cell(
         f"MCS successfully calculated for distance {mcs_min_dist_ui.value}-{mcs_max_dist_ui.value}."
     )
     mcs_execute_status
-    return
 
 
 @app.cell
@@ -884,7 +881,6 @@ def mcs_analysis_set_filter(mcs_analysis, project, record_counts):
             mcs_clear_records_button_ui,
         ]
     )
-    return
 
 
 @app.cell
@@ -900,7 +896,6 @@ def mcs_analysis_overview(mcs_analysis, project, record_counts):
         selection=None,
         show_column_summaries=False,
     )
-    return
 
 
 @app.cell
@@ -912,7 +907,33 @@ def mcs_analysis_properties(mcs_analysis, project, record_counts):
     record_counts
     mcs_analysis_properties_df = mcs_analysis.get_mcs_properties()
     mo.ui.table(mcs_analysis_properties_df, selection=None, page_size=15)
-    return
+
+
+@app.cell
+def mcs_analysis_patches(mcs_analysis, project, record_counts):
+    # record_counts is a reactive dependency: rerun this cell whenever a
+    # calculation or record load changes the available MCS records.
+    record_counts
+    mo.stop(
+        not project.registry.get_by_type("McsData"),
+        mo.md("No MCS calculations run yet"),
+    )
+    mcs_patches_df = mcs_analysis.get_mcs_patches()
+    mo.stop(
+        mcs_patches_df.empty,
+        mo.md(
+            "Per-patch geometry is only available after an MCS search in this "
+            "session (records persist aggregates only)."
+        ),
+    )
+    mo.output.replace(
+        mo.vstack(
+            [
+                mo.md("### MCS patches"),
+                mo.ui.table(mcs_patches_df, selection=None, page_size=15),
+            ]
+        )
+    )
 
 
 @app.cell
@@ -940,7 +961,6 @@ def geo_execute_cell(project, run_geo_btn):
         f"Geometry properties computed for {len(geo_df)} organelles."
     )
     geo_execute_status
-    return
 
 
 @app.cell
@@ -1076,7 +1096,6 @@ def profile_execute_cell(
         )
 
     profile_execute_cell_status  # display the status/table
-    return
 
 
 @app.cell
@@ -1126,28 +1145,41 @@ def prop_display_cell(calc_stats_btn, mesh_id_filter, project, prop_selector):
             df_summary = display_stats.get_summary_dataframe(df_data)
 
             if not df_data.empty:
-                # Identify column types for specialized formatting
+                # Identify column types for specialized formatting. Columns are
+                # structured (group, property) tuples; tables are rendered with
+                # flattened display labels.
                 bool_cols = df_data.select_dtypes(include=[bool]).columns.tolist()
                 float_cols = df_data.select_dtypes(
                     include=["float", "float64"]
                 ).columns.tolist()
+                bool_labels = [column_display_name(col) for col in bool_cols]
+                float_labels = [column_display_name(col) for col in float_cols]
 
                 # Define formatting for the Summary Table
                 # Booleans show as percentage in 'Average' and '-' elsewhere
                 summary_formats = {}
                 for col in df_summary.columns:
                     if col in bool_cols:
-                        summary_formats[col] = lambda x: (
+                        summary_formats[column_display_name(col)] = lambda x: (
                             f"{x * 100:.1f}%" if pd.notnull(x) else "-"
                         )
                     elif col in float_cols:
-                        summary_formats[col] = "{:.3f}".format
+                        summary_formats[column_display_name(col)] = "{:.3f}".format
 
                 # Define formatting for the Raw Data Table
-                data_formats = {col: "{:.3f}".format for col in float_cols}
+                data_formats = {
+                    column_display_name(col): "{:.3f}".format for col in float_cols
+                }
 
+                df_summary_display = df_summary.copy()
+                df_summary_display.columns = [
+                    column_display_name(col) for col in df_summary.columns
+                ]
                 df_display = df_data.copy()
-                for col in float_cols:
+                df_display.columns = [
+                    column_display_name(col) for col in df_data.columns
+                ]
+                for col in float_labels:
                     df_display[col] = df_display[col].replace([np.inf, -np.inf], np.nan)
 
                 for col in ["mesh_centroid", "mesh_inertia"]:
@@ -1158,12 +1190,12 @@ def prop_display_cell(calc_stats_btn, mesh_id_filter, project, prop_selector):
                     [
                         mo.md("### Statistical Summary"),
                         mo.ui.table(
-                            df_summary,
+                            df_summary_display,
                             selection=None,
                             pagination=False,
                             format_mapping=summary_formats,
                             text_justify_columns={
-                                col: "right" for col in (bool_cols + float_cols)
+                                col: "right" for col in (bool_labels + float_labels)
                             },
                         ),
                         mo.md(f"### Raw Organelle Data ({len(df_data)} items)"),
@@ -1173,7 +1205,7 @@ def prop_display_cell(calc_stats_btn, mesh_id_filter, project, prop_selector):
                             pagination=True,
                             max_height=400,
                             format_mapping=data_formats,
-                            text_justify_columns={col: "right" for col in float_cols},
+                            text_justify_columns={col: "right" for col in float_labels},
                         ),
                     ]
                 )
@@ -1205,13 +1237,21 @@ def plot_selector_cell(calc_stats_btn, df_data):
     mo.stop(not plotable_columns, mo.md("No properties selected for plotting."))
 
     # Create the dropdown for the property to plot
+    plotable_labels = {
+        column_display_name(column): column for column in plotable_columns
+    }
     plot_property_ui = mo.ui.dropdown(
-        options=plotable_columns, value=plotable_columns[0], label="property:"
+        options=plotable_labels,
+        value=plotable_columns[0],
+        label="property:",
     )
 
     # Create dropdown for secondary plot options (e.g., histogram or scatter with another property)
     plot_selector_histogram = "freq. (->histogram)"
-    plot_selector_secondary_options = [plot_selector_histogram] + plotable_columns
+    plot_selector_secondary_options = {
+        plot_selector_histogram: plot_selector_histogram,
+        **plotable_labels,
+    }
     plot_secondary_property_ui = mo.ui.dropdown(
         options=plot_selector_secondary_options,
         value=plot_selector_histogram,
@@ -1245,6 +1285,8 @@ def plot_display_cell(
 
     prop_x = plot_property_ui.value
     prop_y = plot_secondary_property_ui.value
+    prop_x_label = column_display_name(prop_x)
+    prop_y_label = column_display_name(prop_y)
 
     fig, ax = plt.subplots(figsize=(8, 4))
 
@@ -1258,8 +1300,8 @@ def plot_display_cell(
             valid_data, bins=10, edgecolor="white", linewidth=1.2
         )
         ax.set_xticks(bins)
-        ax.set_title(f"Distribution of {prop_x}", fontsize=14, pad=15)
-        ax.set_xlabel(prop_x, fontsize=12)
+        ax.set_title(f"Distribution of {prop_x_label}", fontsize=14, pad=15)
+        ax.set_xlabel(prop_x_label, fontsize=12)
         ax.set_ylabel("Frequency", fontsize=12)
         ax.grid(axis="y", linestyle="--", alpha=0.4)
 
@@ -1274,14 +1316,13 @@ def plot_display_cell(
         )
 
         ax.scatter(valid_data[prop_x], valid_data[prop_y], alpha=0.7)
-        ax.set_title(f"{prop_y} vs {prop_x}", fontsize=14, pad=15)
-        ax.set_xlabel(prop_x, fontsize=12)
-        ax.set_ylabel(prop_y, fontsize=12)
+        ax.set_title(f"{prop_y_label} vs {prop_x_label}", fontsize=14, pad=15)
+        ax.set_xlabel(prop_x_label, fontsize=12)
+        ax.set_ylabel(prop_y_label, fontsize=12)
         ax.grid(axis="both", linestyle="--", alpha=0.4)
 
     plt.tight_layout()
     fig
-    return
 
 
 @app.cell
@@ -1412,7 +1453,6 @@ def _(
             )
         else:
             "Unknown dimensionality"
-    return
 
 
 @app.cell
@@ -1468,7 +1508,6 @@ def _(pa, pa_plot_densities_button, pa_records_table):
         )
     else:
         mo.output.replace(pa.plot_multiple_densities(pa_records_filterd)[0])
-    return
 
 
 @app.cell
@@ -1495,7 +1534,6 @@ def _(record_counts, records_save_button, records_update_button):
             ),
         ]
     )
-    return
 
 
 @app.cell
@@ -1544,7 +1582,6 @@ def _(project, records_save_button):
     mo.stop(not records_save_button.value, "Save all records")
     project.registry.save_all_to_yaml()
     mo.md("Saved successfully!")
-    return
 
 
 @app.cell
@@ -1589,7 +1626,6 @@ def _(ca, ca_filter_ui, ca_radius_ui, ca_run_button, project):
 
     project.set_curvature_radius(ca_radius_ui.value)
     ca.calculate_curvature_stats(ids=ca_filter_ui.value)
-    return
 
 
 @app.cell
@@ -1609,7 +1645,6 @@ def _(ca, record_counts):
         },
         selection=None,
     )
-    return
 
 
 @app.cell
@@ -1629,7 +1664,6 @@ def ca_record_control(ca, record_counts):
             ca_clean_own_button,
         ]
     )
-    return
 
 
 @app.cell

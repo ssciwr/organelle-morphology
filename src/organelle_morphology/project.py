@@ -116,6 +116,9 @@ class Project:
             "clipping": lambda: str(self.clipping).replace("\n", ""),
             "level": lambda: str(self.compression_level),
             "simplify": lambda: str(self.simplify),
+            # Debug meshes carry random colors and extra geometry; keep them
+            # out of the normal cache (see source._source_cache_name).
+            "debug": lambda: bool(self.debug),
             "disk": True,
             "cache_root": lambda: self.path,
             "cache_meshes": True,
@@ -259,7 +262,13 @@ class Project:
         if self._cache is None:
             cs = self.cache_settings
             active_sources = sorted(list(self.sources.keys()))
-            name = f"cache_{cs['project_name']}/proj_{active_sources}/{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            name = (
+                f"cache_{cs['project_name']}/proj_{active_sources}/"
+                f"{cs['level']}-{cs['simplify']}/{cs['clipping']}"
+            )
+            if cs.get("debug"):
+                # debug meshing adds geometry, so distances differ too
+                name = f"{name}-debug"
             cache = Cache(cache_name=name, disk=cs["disk"], cache_root=cs["cache_root"])
             self._cache = cache
         return self._cache
@@ -343,6 +352,11 @@ class Project:
                 f"{source_obj.metadata.levels}"
             )
         self.sources[xml_path.stem] = source_obj
+
+        # Project-level caches (the distance matrix and its cache directory)
+        # depend on the set of sources; without this, organelles from the new
+        # source would be silently missing from a previously computed matrix.
+        self.clear_memory_cache()
 
         return source_obj
 
@@ -436,6 +450,9 @@ class Project:
         color_instances=False,
         mcs_min: Optional[float] = None,
         mcs_max: Optional[float] = None,
+        mcs_label: Optional[str] = None,
+        mcs_ids_filter_1: str = "*",
+        mcs_ids_filter_2: str = "*",
         axis: bool = True,
         rot_axis: Optional[str] = None,
         rot_angle: Optional[float] = None,
@@ -470,8 +487,17 @@ class Project:
             mcs_min: Minimum distance threshold for membrane contact site (MCS)
                 visualization. Requires mcs_max to be set. Defaults to None.
             mcs_max: Maximum distance threshold for MCS visualization.
-                Triggers the calculation of this MCS analysis. The contact
-                sites will be colored randomly. Defaults to None.
+                Triggers the calculation of this MCS analysis (unless an
+                existing ``mcs_label`` is given). The contact sites are
+                colored per patch. Defaults to None.
+            mcs_label: An already computed MCS label to display. When given,
+                ``mcs_min``/``mcs_max`` and the id filters are ignored. Use
+                this to show exactly the run a user calculated instead of
+                triggering a new one. Defaults to None.
+            mcs_ids_filter_1: Organelle id filter (glob) for the first side of
+                an MCS search started by this call. Defaults to ``"*"``.
+            mcs_ids_filter_2: Organelle id filter (glob) for the second side of
+                an MCS search started by this call. Defaults to ``"*"``.
             axis: Whether to display coordinate axes. Defaults to True.
             rot_axis: Preview a rotation of the data around this axis.
                 Display two lines indicating a rotation by a given angle.
@@ -505,10 +531,21 @@ class Project:
             transp = True
 
         to_show = []
-        if mcs_max is not None:
-            if mcs_min is None:
-                mcs_min = 0.0
-            mcs_label = self.search_mcs(max_distance=mcs_max, min_distance=mcs_min)
+        if mcs_label is not None or mcs_max is not None:
+            if mcs_label is None:
+                if mcs_min is None:
+                    mcs_min = 0.0
+                mcs_label = self.search_mcs(
+                    max_distance=mcs_max,
+                    min_distance=mcs_min,
+                    ids_filter_1=mcs_ids_filter_1,
+                    ids_filter_2=mcs_ids_filter_2,
+                )
+            if mcs_label not in self.mcs_queries:
+                raise ValueError(
+                    f"Unknown MCS label {mcs_label!r}. Run project.search_mcs "
+                    "first or pass min/max distances instead."
+                )
             mcs_orgs = self.mcs_queries[mcs_label]["organelles"]
             meshes = []
             non_mcs_meshes = []
@@ -517,8 +554,13 @@ class Project:
                     meshes.append(org.get_mesh_mcs_colored(mcs_label))
                 else:
                     non_mcs_meshes.append(reset_color_delayed(org.mesh))
-            meshes.append(merge_meshes(non_mcs_meshes, color=0, transp=transp))
-            mmesh = merge_meshes(meshes, color=0, transp=transp)
+            meshes.append(
+                merge_meshes(non_mcs_meshes, color=0, transp=transp, weld=False)
+            )
+            # No welding: touching organelles would otherwise share vertices
+            # and swap colors at exactly the contact sites. Per-patch colors
+            # also need the per-face vertex split done by the color helper.
+            mmesh = merge_meshes(meshes, color=0, transp=transp, weld=False)
             to_show = [mmesh.compute()]
 
         elif curvature:
@@ -702,19 +744,16 @@ class Project:
             for item in to_show:
                 if isinstance(item, trimesh.Trimesh):
                     try:
-                        # Update vertex and face colors
-                        if (
-                            hasattr(item.visual, "vertex_colors")
-                            and len(item.visual.vertex_colors) > 0
-                        ):
+                        # Touch only the color model the mesh actually uses.
+                        # Setting vertex colors on a face-colored mesh (or the
+                        # reverse) converts through averaging and turns crisp
+                        # per-patch face colors into interpolated gradients.
+                        kind = item.visual.kind
+                        if kind == "vertex" and len(item.visual.vertex_colors):
                             vc = item.visual.vertex_colors.copy()
                             vc[:, 3] = alpha
                             item.visual.vertex_colors = vc
-
-                        if (
-                            hasattr(item.visual, "face_colors")
-                            and len(item.visual.face_colors) > 0
-                        ):
+                        elif kind == "face" and len(item.visual.face_colors):
                             fc = item.visual.face_colors.copy()
                             fc[:, 3] = alpha
                             item.visual.face_colors = fc
@@ -875,11 +914,13 @@ class Project:
         ids_filter_1: str = "*",
         ids_filter_2: str = "*",
         overwrite_mcs_label=False,
+        subdivision_depth: int = 3,
     ):
         """
         This function is used to search for membrane contact sites within a project.
-        Pairs will only be selected when their minimum mesh distance is between
-        the requested min and max distance.
+        Pairs are gated conservatively by ``max_distance`` only; the distance
+        band ``[min_distance, max_distance]`` filters surface points while the
+        per-side MCS patches are computed.
 
         Args:
             project (Project): The project object containing the distance
@@ -894,6 +935,9 @@ class Project:
                 organelles using glob-style patterns. Defaults to "*".
             overwrite_mcs_label (bool, optional): If the label exists, it
                 should be overwritten. Defaults to False.
+            subdivision_depth (int, optional): Maximum midpoint refinement
+                depth for boundary faces. Defaults to 3, the documented
+                accuracy setting.
 
         Returns:
             str: The label of this mcs search
@@ -906,6 +950,7 @@ class Project:
             max_distance=max_distance,
             min_distance=min_distance,
             overwrite=overwrite_mcs_label,
+            subdivision_depth=subdivision_depth,
         )
 
     @property
@@ -1009,11 +1054,31 @@ class Project:
 
     @property
     def distance_matrix(self):
-        """
-        Returns the distance matrix of all organeles in the project in micro meters.
+        """Upper-bound surface distance matrix of all organelles (µm).
+
+        Each entry is ``min(d_AB, d_BA)``, the smaller of the two
+        bidirectional vertex-to-surface minima. It overestimates the true
+        surface-to-surface minimum by at most ``max(h_A, h_B)``: ``d_AB``
+        alone errs by at most ``h_A`` and ``d_BA`` by at most ``h_B``, where
+        ``h`` is a mesh's sampling radius. ``-1`` marks pairs that were not
+        evaluated (domain decomposition) or lie beyond the computed
+        ``max_distance``. Use :attr:`distance_matrix_lower` for the rigorous
+        lower bound.
         """
 
         return generate_distance_matrix(self)
+
+    @property
+    def distance_matrix_lower(self):
+        """Rigorous lower-bound surface distance matrix of all organelles (µm).
+
+        Companion to :attr:`distance_matrix`: every evaluated pair stores
+        ``max(d_AB - h_A, d_BA - h_B, 0)``, which can never exceed the true
+        surface-to-surface minimum. ``-1`` marks pairs that were not evaluated.
+        """
+
+        generate_distance_matrix(self)
+        return self.cache["distance_matrix_lower"]
 
     def clear_blacklist(self):
         self.permanent_blacklist.clear()
@@ -1286,6 +1351,19 @@ class Project:
     def get_record_stats(self):
         return self.registry.summary()
 
+    def invalidate_mcs_results(self):
+        """Drop computed MCS labels and their in-memory patch geometry.
+
+        ``_mcs_labels`` only records completed runs; the actual patches live on
+        the organelles. They must be invalidated together, otherwise a later
+        run of the same label finds no registry entry and appends its patches
+        to the leftovers. Persistent ``McsData`` records are not dropped here:
+        ``generate_mcs`` replaces the records of a recomputed label.
+        """
+        self._mcs_labels = {}
+        for source in getattr(self, "sources", {}).values():
+            source.clear_mcs()
+
     def clear_memory_cache(self):
         """(Re)initialize project-level storage."""
 
@@ -1293,7 +1371,7 @@ class Project:
         self._mesh_properties = {}
         self._geometric_properties = {}
         self._curvature_map = {}
-        self._mcs_labels = {}  # {label: {max_distance: float, min_distance: float}}
+        self.invalidate_mcs_results()
         self._max_compute_distance = 0.0
         self._cache = None
 

@@ -2,7 +2,7 @@ import logging
 
 from organelle_morphology import distance_calculations
 from organelle_morphology.distance_calculations import (
-    MembraneContactSiteCalculator,
+    calc_mcs_delayed,
     chunk_domain_masks,
     generate_distance_matrix,
     generate_mcs,
@@ -87,19 +87,23 @@ def test_distance_matrix_incomplete(project_with_sources):
 def test_distance_matrix_incomplete_dd_compair(project_with_sources):
     project_with_sources.max_distance = 10
     df = generate_distance_matrix(project_with_sources, domain_decomposition=False)
+    lower = project_with_sources.cache["distance_matrix_lower"]
     project_with_sources.clear_caches(True)
     project_with_sources.max_distance = 10
     df2 = generate_distance_matrix(project_with_sources, domain_decomposition=True)
+    lower2 = project_with_sources.cache["distance_matrix_lower"]
     project_with_sources.clear_caches(True)
     project_with_sources.max_distance = 10
     df3 = generate_distance_matrix(
         project_with_sources, domain_decomposition=False, chunk_dd=True
     )
+    lower3 = project_with_sources.cache["distance_matrix_lower"]
     project_with_sources.clear_caches(True)
     project_with_sources.max_distance = 10
     df4 = generate_distance_matrix(
         project_with_sources, domain_decomposition=True, chunk_dd=True
     )
+    lower4 = project_with_sources.cache["distance_matrix_lower"]
 
     idxs = np.nonzero((0 <= df) & (df <= 10))
     pairs = list(zip(*idxs))
@@ -111,6 +115,11 @@ def test_distance_matrix_incomplete_dd_compair(project_with_sources):
     assert np.all(df == df2)
     assert np.all(df == df3)
     assert np.all(df == df4)
+
+    # the lower bound matrix must agree across all decomposition strategies
+    assert np.all(lower == lower2)
+    assert np.all(lower == lower3)
+    assert np.all(lower == lower4)
 
 
 def test_chunk_domain_masks_stay_paired():
@@ -178,6 +187,7 @@ def test_distance_matrix_no_source(project):
 def test_distance_matrix_cached(project_with_sources):
     dummy = "DUMMY"
     project_with_sources.cache["distance_matrix"] = dummy
+    project_with_sources.cache["distance_matrix_lower"] = "DUMMY_LOWER"
     project_with_sources.cache["max_distance_computed"] = 100
 
     assert generate_distance_matrix(project_with_sources) is dummy
@@ -199,141 +209,8 @@ def test_get_min_dist():
     assert d1[1] == 2.0
     assert d2[1] == 0.0
     assert d3[1] == 0.0
-
-
-def test_search_mcs(project_with_sources):
-    p = project_with_sources
-    s = p.sources["synth_data"]
-    p.simplify = 0.0
-    meshes = [s.meshes[i].compute() for i in (7, 3)]
-
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", meshes[0], meshes[1])
-
-    assert calculator.id_source == "a"
-    assert calculator.id_target == "b"
-    assert calculator.distances.shape == (226,)
-    assert all(calculator.dot_products < 0)
-    np.testing.assert_almost_equal(calculator.min_distance, 88.97752525)
-
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", meshes[1], meshes[0])
-
-    assert calculator.id_source == "b"
-    assert calculator.id_target == "a"
-    np.testing.assert_almost_equal(calculator.min_distance, 88.97752525)
-
-
-def test_search_mcs_inverted_normals(project_with_sources, mocker):
-    p = project_with_sources
-    p.simplify = 0.0
-    s = p.sources["synth_data"]
-    meshes = [s.meshes[i].compute() for i in (7, 3)]
-
-    # test inverted normals
-    calculator = MembraneContactSiteCalculator()
-    meshes[1].faces = meshes[1].faces[:, [2, 1, 0]]
-
-    mocker.patch.object(calculator, "_repair_meshes")
-    calculator.search_mcs("a", "b", meshes[0], meshes[1])
-
-    assert calculator.id_source == "a"
-    assert calculator.id_target == "b"
-    assert calculator.distances.shape == (226,)
-    assert all(calculator.dot_products > 0)
-    np.testing.assert_almost_equal(calculator.min_distance, 88.97752525216691)
-
-
-def test_analyze_mcs(project_with_sources):
-    p = project_with_sources
-    s = p.sources["synth_data"]
-    p.simplify = 0.0
-    meshes = [s.meshes[i].compute() for i in (7, 3)]
-
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", meshes[0], meshes[1])
-
-    calculator.analyze_mcs("test", 90, 0)
-    assert np.all(calculator._distances < 90)
-    assert np.all(calculator._distances > 88)
-    assert calculator._distances.shape == (20,)
-    assert calculator.distances.shape == (226,)
-
-    assert isinstance(calculator.mcs_source, dict)
-    assert isinstance(calculator.mcs_target, dict)
-
-    source_v = calculator.mesh_source.vertices[calculator.mcs_source["vertices_index"]]
-    target_v = calculator.mesh_target.vertices[calculator.mcs_target["vertices_index"]]
-    np.testing.assert_array_equal(
-        calculator._distances, np.linalg.norm(source_v - target_v, axis=1)
-    )
-
-
-def test_search_mcs_watertight_meshes():
-    """Test the search_mcs function with different combinations of watertight meshes."""
-
-    # Create simple watertight mesh (sphere)
-    mesh_watertight = trimesh.primitives.Sphere(radius=1.0)
-
-    vertices = np.array(
-        [
-            [0, 0, 0],
-            [1, 0, 0],
-            [0, 1, 0],  # Triangle 1
-            [1, 1, 0],
-            [1, 0, 1],
-            [0, 1, 1],  # Triangle 2
-        ]
-    )
-    faces = np.array(
-        [
-            [0, 1, 2],  # First triangle
-            [3, 4, 5],  # Second triangle (disconnected)
-        ]
-    )
-    mesh_non_watertight = trimesh.Trimesh(vertices=vertices, faces=faces)
-
-    # Test case 1: Both meshes watertight
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", mesh_watertight, mesh_watertight)
-
-    assert calculator.id_source == "a"
-    assert calculator.id_target == "b"
-    assert calculator.distances is not None
-    assert calculator.min_distance >= 0 or np.isnan(calculator.min_distance)
-
-    # Test case 2: First mesh watertight, second not
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", mesh_watertight, mesh_non_watertight)
-
-    assert calculator.id_source == "a"
-    assert calculator.id_target == "b"
-    assert calculator.distances is not None
-
-    # Test case 3: First mesh not watertight, second watertight
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", mesh_non_watertight, mesh_watertight)
-
-    assert calculator.id_source == "b"
-    assert calculator.id_target == "a"
-    assert calculator.distances is not None
-
-    # Test case 4: Neither mesh watertight
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("a", "b", mesh_non_watertight, mesh_non_watertight)
-
-    assert calculator.id_source == "a"  # Should pick smaller mesh as source
-    assert calculator.id_target == "b"
-    assert calculator.distances is not None
-
-    # Test with different vertex counts to verify ordering logic
-    small_mesh = trimesh.primitives.Sphere(radius=1.0, subdivisions=3)
-    large_mesh = trimesh.primitives.Sphere(radius=1.0, subdivisions=5)
-
-    calculator = MembraneContactSiteCalculator()
-    calculator.search_mcs("small", "large", small_mesh, large_mesh)
-    assert calculator.id_source == "large"
-    assert calculator.id_target == "small"
+    # the lower bound never exceeds the upper bound and is clamped at zero
+    assert all(0.0 <= r[2] <= r[1] for r in [d1, d2, d3])
 
 
 def test_generate_mcs(project_with_sources):
@@ -344,12 +221,192 @@ def test_generate_mcs(project_with_sources):
     assert list(p.mcs_labels)[0] == "0-90,-"
     org = p.get_organelles("mito_0007")[0]
     assert "0-90,-" in org.mcs.keys()
-    # deviation due to mesh normals and subsequent filtering
-    # -> different area on windows
 
     mcs_stats = p.registry.get_by_type("McsData")
     assert len(mcs_stats) == 19
     stat = [s for s in mcs_stats if s.meta.organelle_id == org.id][0]
 
-    np.testing.assert_almost_equal(stat.data.mean_area, 240.6018779, decimal=1)
-    assert stat.data.n_contacts == 7
+    # point-to-surface geometry finds contact sites; the exact analytic
+    # accuracy contract is owned by ticket 05.
+    assert stat.data.total_area > 0
+    assert stat.data.n_contacts >= 1
+    assert stat.data.min_dist >= 0
+
+
+def _patch_ids(org, mcs_label):
+    return sorted(
+        patch["patch_id"]
+        for patches in org.mcs.get(mcs_label, {}).values()
+        for patch in patches
+    )
+
+
+def _mcs_record(project, organelle_id, mcs_label):
+    records = [
+        record
+        for record in project.registry.get_by_type("McsData")
+        if record.meta.organelle_id == organelle_id
+        and record.meta.mcs_label == mcs_label
+    ]
+    assert len(records) == 1
+    return records[0]
+
+
+def test_calc_mcs_delayed_forwards_subdivision_depth():
+    """The pipeline exposes the refinement depth instead of hardcoding it."""
+    mesh_a = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    mesh_b = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    mesh_b.apply_translation((0.0, 0.0, 2.05))
+
+    coarse_a, _ = calc_mcs_delayed(
+        "0-0.1,-",
+        "a",
+        "b",
+        mesh_a,
+        mesh_b,
+        max_dist=0.1,
+        min_dist=0.0,
+        subdivision_depth=0,
+    ).compute()
+    fine_a, _ = calc_mcs_delayed(
+        "0-0.1,-",
+        "a",
+        "b",
+        mesh_a,
+        mesh_b,
+        max_dist=0.1,
+        min_dist=0.0,
+        subdivision_depth=3,
+    ).compute()
+
+    coarse_samples = sum(len(p["distances"]) for p in coarse_a["patches"])
+    fine_samples = sum(len(p["distances"]) for p in fine_a["patches"])
+    assert fine_samples > coarse_samples
+    assert sum(p["area"] for p in fine_a["patches"]) != pytest.approx(
+        sum(p["area"] for p in coarse_a["patches"]), rel=1e-9
+    )
+
+
+def test_search_mcs_overwrite_replaces_instead_of_appending(project_with_sources):
+    """Re-running a label must not double counts, patch ids or records.
+
+    The overwrite path also has to drop partners that no longer pass the pair
+    gate instead of leaving their stale patches behind.
+    """
+    p = project_with_sources
+    p.simplify = 0.0
+    label = p.search_mcs(90)
+
+    org = p.get_organelles("mito_0007")[0]
+    first_ids = _patch_ids(org, label)
+    assert first_ids
+    first_counts = (
+        _mcs_record(p, org.id, label).data.n_contacts,
+        _mcs_record(p, org.id, label).data.n_partners,
+    )
+    first_records = len(p.registry.get_by_type("McsData"))
+
+    p.search_mcs(90, overwrite_mcs_label=True)
+
+    assert _patch_ids(org, label) == first_ids
+    assert len(_patch_ids(org, label)) == len(set(_patch_ids(org, label)))
+    data = _mcs_record(p, org.id, label).data
+    assert (data.n_contacts, data.n_partners) == first_counts
+    records = p.registry.get_by_type("McsData")
+    assert len(records) == first_records
+    keys = [(rec.meta.mcs_label, rec.meta.organelle_id) for rec in records]
+    assert len(keys) == len(set(keys))
+
+    # Force one partner of this organelle out of the conservative gate. On the
+    # next overwrite its stale patches must disappear from `org.mcs`.
+    partner = next(iter(org.mcs[label]))
+    lower = p.cache["distance_matrix_lower"]
+    lower.loc[org.id, partner] = 1e6
+    lower.loc[partner, org.id] = 1e6
+
+    p.search_mcs(90, overwrite_mcs_label=True)
+
+    assert partner not in org.mcs.get(label, {})
+    assert partner not in _mcs_record(p, org.id, label).data.partners
+    partner_records = [
+        rec
+        for rec in p.registry.get_by_type("McsData")
+        if rec.meta.mcs_label == label and rec.meta.organelle_id == partner
+    ]
+    for record in partner_records:
+        assert org.id not in record.data.partners
+
+
+def test_search_mcs_after_cache_clear_replaces_records(project_with_sources):
+    """A cache reset drops labels; the next run must replace stale records.
+
+    Record equality ignores data, so a recomputed record with the same metadata
+    would otherwise be rejected as a duplicate and the old aggregates would
+    survive next to the fresh patches.
+    """
+    p = project_with_sources
+    p.simplify = 0.0
+    label = p.search_mcs(90)
+
+    org = p.get_organelles("mito_0007")[0]
+    first_ids = _patch_ids(org, label)
+    first = _mcs_record(p, org.id, label).data
+    first_records = len(p.registry.get_by_type("McsData"))
+
+    p.clear_memory_cache()
+    assert label not in p.mcs_labels
+    assert label not in org.mcs
+
+    assert p.search_mcs(90) == label
+
+    assert _patch_ids(org, label) == first_ids
+    record = _mcs_record(p, org.id, label).data
+    assert record.n_contacts == first.n_contacts
+    assert record.total_area == pytest.approx(first.total_area)
+    records = p.registry.get_by_type("McsData")
+    assert len(records) == first_records
+    keys = [(rec.meta.mcs_label, rec.meta.organelle_id) for rec in records]
+    assert len(keys) == len(set(keys))
+
+
+def test_calc_mcs_delayed_patch_shape():
+    """The delayed side result carries the per-patch records for add_mcs."""
+    mesh_a = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    mesh_b = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    mesh_b.apply_translation((0.0, 0.0, 2.05))
+
+    result = calc_mcs_delayed(
+        "0-0.1,-", "a", "b", mesh_a, mesh_b, max_dist=0.1, min_dist=0.0
+    )
+    mcs_a, mcs_b = result.compute()
+
+    for mcs, self_id, partner_id, mesh in (
+        (mcs_a, "a", "b", mesh_a),
+        (mcs_b, "b", "a", mesh_b),
+    ):
+        assert set(mcs) == {
+            "self_id",
+            "partner_id",
+            "mcs_label",
+            "patches",
+        }
+        assert mcs["self_id"] == self_id
+        assert mcs["partner_id"] == partner_id
+        assert mcs["mcs_label"] == "0-0.1,-"
+        assert len(mcs["patches"]) == 1
+        patch = mcs["patches"][0]
+        assert set(patch) == {
+            "patch_id",
+            "faces_index",
+            "distances",
+            "sample_areas",
+            "area",
+            "truncated",
+            "partner_patch_ids",
+        }
+        assert patch["sample_areas"].shape == patch["distances"].shape
+        assert patch["sample_areas"].sum() == pytest.approx(patch["area"])
+        assert patch["patch_id"].startswith(f"{self_id}~{partner_id}~")
+        assert patch["area"] > 0
+        assert len(patch["distances"]) > 0
+        assert set(patch["faces_index"]) <= set(range(len(mesh.faces)))

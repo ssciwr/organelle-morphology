@@ -162,15 +162,270 @@ def measure_gaussian_curvature_delayed(tmesh: Trimesh, radius: float):
     return curvature_vertices
 
 
+#: Neutral color of un-coloured display meshes.
+BACKGROUND_RGBA = np.array([100, 100, 100, 255], dtype=np.uint8)
+
+
+def to_rgba(color) -> np.ndarray:
+    """Coerce one color to a ``uint8`` RGBA row.
+
+    Accepts RGB or RGBA, either as 0-255 integers or as 0-1 floats (e.g. a
+    matplotlib colormap entry). An RGB color gets an opaque alpha channel.
+    Explicit ``uint8`` conversion is required because trimesh reads float
+    colors through its ``face_colors`` setter as 0-1 values, which would turn
+    an RGB 0-255 triple into a clipped white.
+
+    Args:
+        color: A single color, length 3 or 4.
+
+    Returns:
+        np.ndarray: ``(4,)`` array of ``uint8``.
+    """
+    arr = np.asarray(color, dtype=np.float64).reshape(-1)
+    if arr.size == 3:
+        arr = np.append(arr, 255.0)
+    if arr.size != 4:
+        raise ValueError(f"Expected an RGB or RGBA color, got {arr.size} values")
+    if arr.max(initial=0.0) <= 1.0:
+        arr = arr * 255.0
+    return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
+
+
+def to_rgba_array(colors) -> np.ndarray:
+    """Coerce an ``(n, 3)`` or ``(n, 4)`` color array to ``uint8`` RGBA."""
+    colors = np.asarray(colors, dtype=np.float64)
+    if colors.ndim != 2 or colors.shape[1] not in (3, 4):
+        raise ValueError(
+            f"Expected an (n, 3) or (n, 4) color array, got {colors.shape}"
+        )
+    if colors.shape[1] == 3:
+        colors = np.concatenate([colors, np.full((len(colors), 1), 255.0)], axis=1)
+    if colors.max(initial=0.0) <= 1.0:
+        colors = colors * 255.0
+    return np.clip(np.rint(colors), 0, 255).astype(np.uint8)
+
+
+# The display helpers below never modify their input mesh. They work on a
+# copy because the input is often the persisted mesh held by the source mesh
+# cache: mutating it would leak colors into meshes returned by later, unrelated
+# views (and into `color=0` exports).
+
+
 @delayed
 def reset_color_delayed(tmesh):
-    tmesh.visual.vertex_colors[:] = [100, 100, 100, 255]
+    """Copy ``tmesh`` and paint all its faces with the neutral background color.
+
+    Face colors (not vertex colors) are used so that per-patch colors stay
+    crisp: vertex colors are interpolated across triangles, which smears a
+    patch into its non-member neighbours.
+    """
+    tmesh = tmesh.copy()
+    face_colors = np.empty((len(tmesh.faces), 4), dtype=np.uint8)
+    face_colors[:] = BACKGROUND_RGBA
+    tmesh.visual.face_colors = face_colors
     return tmesh
 
 
 @delayed
 def color_delayed_trimesh_vertices(tmesh, vertices, color):
-    tmesh.visual.vertex_colors[vertices] = color
+    """Copy ``tmesh`` and color the given vertices."""
+    tmesh = tmesh.copy()
+    tmesh.visual.vertex_colors[vertices] = to_rgba(color)
+    return tmesh
+
+
+@delayed
+def color_delayed_trimesh_faces(tmesh, faces, color):
+    """Copy ``tmesh`` and color the given faces (per-face, not per vertex)."""
+    faces = np.asarray(faces, dtype=np.int64)
+    tmesh = tmesh.copy()
+    if faces.size == 0:
+        return tmesh
+    face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
+    face_colors[faces] = to_rgba(color)
+    tmesh.visual.face_colors = face_colors
+    return tmesh
+
+
+_PATCH_PALETTE: Optional[np.ndarray] = None
+
+
+def patch_palette() -> np.ndarray:
+    """Return the qualitative palette used for MCS patches (RGBA, ``uint8``).
+
+    Combines ``tab20``, ``tab20b`` and ``tab20c`` and drops low-saturation
+    entries. ``tab20`` itself contains two greys (indices 14 and 15), which
+    are nearly invisible on the grey un-coloured mesh; filtering by
+    saturation removes those.
+    """
+    global _PATCH_PALETTE
+    if _PATCH_PALETTE is not None:
+        return _PATCH_PALETTE
+    colors = []
+    for name in ("tab20", "tab20b", "tab20c"):
+        cmap = mpl.colormaps[name]
+        for index in range(cmap.N):
+            rgba = np.asarray(cmap(index), dtype=np.float64)
+            high, low = rgba[:3].max(), rgba[:3].min()
+            saturation = 0.0 if high <= 0.0 else (high - low) / high
+            if saturation < 0.35:
+                continue
+            colors.append(rgba)
+    _PATCH_PALETTE = to_rgba_array(colors)
+    return _PATCH_PALETTE
+
+
+def _patch_face_owners(n_faces: int, faces_per_patch) -> np.ndarray:
+    """Map each face to the first patch that claims it (``-1`` if none).
+
+    Patches are connected sets of *sub*-faces of the mesh, so adjacent
+    patches can share a parent face. Rendering cannot show two colors on one
+    face; assigning it to the first claiming patch makes the choice
+    deterministic and independent of the color loop order.
+    """
+    owner = np.full(n_faces, -1, dtype=np.int64)
+    for index, faces in enumerate(faces_per_patch):
+        faces = np.asarray(faces, dtype=np.int64)
+        if faces.size == 0:
+            continue
+        free = owner[faces] < 0
+        owner[faces[free]] = index
+    return owner
+
+
+def _greedy_patch_colors(
+    faces: np.ndarray,
+    n_vertices: int,
+    owner: np.ndarray,
+    n_patches: int,
+    n_colors: int,
+) -> np.ndarray:
+    """Assign palette indices so edge-adjacent patches differ where possible."""
+    if n_patches == 0:
+        return np.empty(0, dtype=np.int64)
+    faces = np.asarray(faces, dtype=np.int64)
+    if len(faces) == 0:
+        return np.zeros(n_patches, dtype=np.int64)
+
+    edge_faces = np.concatenate(
+        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
+    )
+    edge_owners = np.tile(owner, 3)
+    lo = edge_faces.min(axis=1)
+    hi = edge_faces.max(axis=1)
+    keys = lo * max(n_vertices, 1) + hi
+    order = np.argsort(keys, kind="stable")
+    keys = keys[order]
+    edge_owners = edge_owners[order]
+    same = keys[1:] == keys[:-1]
+    first = edge_owners[:-1][same]
+    second = edge_owners[1:][same]
+    valid = (first >= 0) & (second >= 0) & (first != second)
+
+    neighbors: list[set[int]] = [set() for _ in range(n_patches)]
+    for a, b in zip(first[valid].tolist(), second[valid].tolist()):
+        neighbors[a].add(b)
+        neighbors[b].add(a)
+
+    n_colors = max(n_colors, 1)
+    colors = np.zeros(n_patches, dtype=np.int64)
+
+    for patch in range(n_patches):
+        used = {colors[other] for other in neighbors[patch] if other < patch}
+        # Start at a per-patch entry rather than always at 0: isolated patches
+        # have no neighbors to avoid, and would otherwise all share one color.
+        color = patch % n_colors
+        if len(used) >= n_colors:
+            colors[patch] = patch % n_colors
+        else:
+            while color in used:
+                color = (color + 1) % n_colors
+            colors[patch] = color
+    return colors
+
+
+#: Minimum painted share of a patch's parent faces for it to be rendered.
+#:
+#: Patches are classified on sub-faces (up to 1/64 of a face) but rendered by
+#: painting whole parent faces. A patch that covers only a tiny corner of its
+#: faces would otherwise be drawn as a whole face of its own color, which is
+#: exactly the speckle that makes such a view unreadable. Analysis keeps every
+#: patch (no minimum size by design); this only decides what is drawn.
+MIN_PATCH_RENDER_SHARE = 0.25
+
+
+@delayed
+def color_delayed_trimesh_patches(
+    tmesh,
+    faces_per_patch,
+    patch_areas=None,
+    palette=None,
+    min_footprint_share: float = MIN_PATCH_RENDER_SHARE,
+):
+    """Copy ``tmesh`` and color each MCS patch with its own face color.
+
+    Patches are colored per face, not per vertex: vertex colors are
+    interpolated across triangles, so painting the vertices of a patch's
+    faces smears the patch into every neighbouring face that reuses one of
+    those vertices. Neighbouring patches receive different palette entries
+    (greedy edge coloring with a rotating start), and the excluded grey
+    entries of ``tab20`` are never used.
+
+    Shared vertices are then split (``unmerge_vertices``) so the per-face
+    colors survive formats without a per-face color concept (glTF/GLB, which
+    the marimo viewer and ``scene.export`` use). Without the split the
+    exporter averages the colors of the faces meeting at a vertex and
+    reintroduces the gradient borders that per-face coloring avoids.
+
+    Args:
+        tmesh (Trimesh): Mesh to color. Not modified.
+        faces_per_patch (list[np.ndarray]): Face indices per patch. Faces
+            claimed by several patches take the color of the first patch.
+        patch_areas: Optional area per patch. When given, patches whose area
+            covers less than ``min_footprint_share`` of their parent faces
+            are not drawn (their whole-face footprint would misrepresent
+            them).
+        palette: Optional (n, 3) or (n, 4) color palette; defaults to
+            :func:`patch_palette`.
+        min_footprint_share: Minimum ``patch area / parent face area`` for a
+            patch to be drawn. ``0`` draws every patch.
+
+    Returns:
+        Trimesh: An independent, face-colored copy with unmerged vertices.
+    """
+    tmesh = tmesh.copy()
+    if palette is None:
+        palette = patch_palette()
+    else:
+        palette = to_rgba_array(palette)
+    faces_per_patch = [np.asarray(faces, dtype=np.int64) for faces in faces_per_patch]
+    if patch_areas is not None:
+        areas = np.asarray(patch_areas, dtype=np.float64)
+        footprints = np.array(
+            [tmesh.area_faces[faces].sum() for faces in faces_per_patch]
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            share = np.divide(
+                areas,
+                footprints,
+                out=np.ones_like(areas),
+                where=footprints > 0.0,
+            )
+        keep = share >= min_footprint_share
+        faces_per_patch = [faces for faces, draw in zip(faces_per_patch, keep) if draw]
+    owner = _patch_face_owners(len(tmesh.faces), faces_per_patch)
+    colors = _greedy_patch_colors(
+        tmesh.faces,
+        len(tmesh.vertices),
+        owner,
+        len(faces_per_patch),
+        len(palette),
+    )
+    face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
+    owned = owner >= 0
+    face_colors[owned] = palette[colors[owner[owned]]]
+    tmesh.visual.face_colors = face_colors
+    tmesh.unmerge_vertices()
     return tmesh
 
 
@@ -190,7 +445,8 @@ def color_delayed_trimesh_rgba(
         )
     else:
         norm = mpl.colors.Normalize(vmin=vmin, vmax=vmax)
-    colors = cm(norm(values))
+    colors = to_rgba_array(cm(norm(values)))
+    tmesh = tmesh.copy()
     tmesh.visual.face_colors = (0, 0, 0, 0)
     tmesh.visual.vertex_colors = colors
     return tmesh
@@ -199,10 +455,10 @@ def color_delayed_trimesh_rgba(
 @delayed
 def color_delayed_trimesh(tmesh: Trimesh, color: int, transp: bool) -> Trimesh:
     """
-    Apply color and transparency to a trimesh.
+    Apply color and transparency to a copy of a trimesh.
 
     Args:
-        tmesh (Trimesh): The trimesh to color.
+        tmesh (Trimesh): The trimesh to color. Not modified.
         color (int): The color scheme to apply. If 1, a random color
             per mesh is used. If 2, viridis colormap is used.
             If less than 0, tab20 colormap is used with the
@@ -212,18 +468,29 @@ def color_delayed_trimesh(tmesh: Trimesh, color: int, transp: bool) -> Trimesh:
     Returns:
         Trimesh: The colored and potentially transparent trimesh.
     """
+    tmesh = tmesh.copy()
     if color:
         if color == 1:
-            tmesh.visual.face_colors = trimesh.visual.random_color()
+            face_colors = to_rgba_array(
+                np.tile(trimesh.visual.random_color(), (len(tmesh.faces), 1))
+            )
         elif color == 2:
             viridis = mpl.colormaps.get("viridis")
-            tmesh.visual.face_colors = viridis.resampled(len(tmesh.faces)).colors
+            face_colors = to_rgba_array(viridis.resampled(len(tmesh.faces)).colors)
         elif color < 0:
             cm = mpl.colormaps.get("tab20")
-            tmesh.visual.face_colors = cm.colors[-color % 20]
-
-    if transp:
-        tmesh.visual.face_colors[:, 3] = 100
+            face_colors = to_rgba_array(
+                np.tile(cm.colors[-color % 20], (len(tmesh.faces), 1))
+            )
+        else:
+            face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
+        if transp:
+            face_colors[:, 3] = 100
+        tmesh.visual.face_colors = face_colors
+    elif transp:
+        face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
+        face_colors[:, 3] = 100
+        tmesh.visual.face_colors = face_colors
 
     return tmesh
 
@@ -253,12 +520,15 @@ def _weld_fragments(tmesh: Trimesh, resolution: Optional[Iterable[float]] = None
 
 @delayed
 def merge_delayed_trimeshes(
-    tmeshes: list[Trimesh], resolution: Optional[Iterable[float]] = None
+    tmeshes: list[Trimesh],
+    resolution: Optional[Iterable[float]] = None,
+    weld: bool = True,
 ):
     tmesh = Trimesh()
     for mesh in tmeshes:
         tmesh += mesh
-    _weld_fragments(tmesh, resolution)
+    if weld:
+        _weld_fragments(tmesh, resolution)
     return tmesh
 
 
@@ -491,6 +761,7 @@ def merge_meshes(
     color: Optional[int] = None,
     transp=False,
     resolution: Optional[Iterable[float]] = None,
+    weld: bool = True,
 ) -> Delayed:
     """Merges delayed meshes into one delayed Mesh object
 
@@ -498,6 +769,12 @@ def merge_meshes(
     meeting at a shared seam are connected correctly. If the voxel size
     (`resolution`, micrometers per voxel, per axis) is given, welding is
     done in voxel units (see `_weld_fragments`), otherwise exactly.
+
+    Welding ignores colors and keeps the first of a group of coincident
+    vertices, so it must be disabled (``weld=False``) for display scenes that
+    carry per-face or per-patch colors; otherwise touching organelles swap
+    colors exactly at their contact sites. Display meshes also split vertices
+    per face for glTF export, which welding would undo.
     """
 
     meshes = list(meshes)
@@ -511,7 +788,7 @@ def merge_meshes(
     batch_size = 1000
     while len(meshes) > 1:
         if len(meshes) <= batch_size:
-            return merge_delayed_trimeshes(meshes, resolution=resolution)
+            return merge_delayed_trimeshes(meshes, resolution=resolution, weld=weld)
         else:
             new_meshes = []
             for i in range(0, len(meshes), batch_size):
@@ -519,7 +796,9 @@ def merge_meshes(
                 if len(batch) == 1:
                     new_meshes.append(batch[0])
                 else:
-                    merged = merge_delayed_trimeshes(batch, resolution=resolution)
+                    merged = merge_delayed_trimeshes(
+                        batch, resolution=resolution, weld=weld
+                    )
                     new_meshes.append(merged)
             meshes = new_meshes
     return meshes[0]
@@ -600,35 +879,6 @@ def show(meshes):
     scene = scene.scaled(1 / scene.scale)
     scene.show()
     return scene
-
-
-def boxes_overlap(box1, box2):
-    """
-    Determine if two bounding boxes overlap.
-
-    Args:
-        box1, box2: tuple of two numpy arrays
-            Each box is defined by two points: (min_point, max_point)
-            where min_point has the lowest x, y, z coordinates
-            and max_point has the highest x, y, z coordinates
-
-    Returns:
-        bool: True if boxes overlap, False otherwise
-    """
-    min1, max1 = box1
-    min2, max2 = box2
-
-    if (
-        max1[0] < min2[0]
-        or max2[0] < min1[0]
-        or max1[1] < min2[1]
-        or max2[1] < min1[1]
-        or max1[2] < min2[2]
-        or max2[2] < min1[2]
-    ):
-        return False
-
-    return True
 
 
 def dict_lists_to_tuples(d: dict) -> dict:

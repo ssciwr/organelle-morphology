@@ -1,10 +1,14 @@
 import trimesh
+from dask.delayed import delayed
 from organelle_morphology.util import (
     block_to_coords,
+    color_delayed_trimesh_faces,
+    color_delayed_trimesh_patches,
     get_neighboring_chunks,
     measure_gaussian_curvature_delayed,
     merge_mesh_dict_values,
     merge_meshes,
+    reset_color_delayed,
     simplify_mesh,
 )
 import numpy as np
@@ -379,3 +383,67 @@ def test_simplify_mesh_retries_with_reduced_target(mocker):
     assert len(calls) == 2
     assert calls[0] == round(0.5 * n_faces)
     assert simplified.faces.shape[0] == calls[1]
+
+
+# ---------------------------------------------------------------------------
+# display coloring must not touch the (persisted) source mesh
+# ---------------------------------------------------------------------------
+
+
+def _shared_edge_pair():
+    return trimesh.Trimesh(
+        vertices=[
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        faces=[[0, 1, 2], [0, 2, 3]],
+        process=False,
+    )
+
+
+def test_color_helpers_do_not_mutate_the_input_mesh():
+    mesh = _shared_edge_pair()
+    base = delayed(mesh)  # stands in for the persisted source mesh cache
+
+    reset_color_delayed(base).compute()
+    color_delayed_trimesh_faces(base, np.array([0]), [255, 0, 0, 255]).compute()
+    color_delayed_trimesh_patches(base, [np.array([0]), np.array([1])]).compute()
+
+    # the cached mesh is still an untouched, un-colored mesh
+    cached = base.compute()
+    assert cached.visual.kind is None
+    assert mesh.visual.kind is None
+
+
+def test_patch_coloring_is_per_face_and_survives_merging():
+    mesh = _shared_edge_pair()
+    colored = color_delayed_trimesh_patches(
+        delayed(mesh), [np.array([0]), np.array([1])]
+    ).compute()
+
+    assert colored.visual.kind == "face"
+    face_colors = np.asarray(colored.visual.face_colors)
+    assert not np.array_equal(face_colors[0], face_colors[1])
+    # each face owns its three vertices, so glTF export keeps the exact colors
+    assert len(colored.vertices) == 3 * len(colored.faces)
+
+    merged = merge_meshes(
+        [delayed(colored), delayed(trimesh.creation.box())],
+        weld=False,
+    ).compute()
+    assert merged.visual.kind == "face"
+    merged_face_colors = np.asarray(merged.visual.face_colors)
+    np.testing.assert_array_equal(merged_face_colors[:2], face_colors)
+
+
+def test_tiny_patches_are_not_painted():
+    """A patch covering a corner of a face must not paint the whole face."""
+    mesh = _shared_edge_pair()  # face area 0.5
+    base = reset_color_delayed(delayed(mesh))
+    colored = color_delayed_trimesh_patches(
+        base, [np.array([0])], patch_areas=[0.01]
+    ).compute()
+    face_colors = np.asarray(colored.visual.face_colors)
+    np.testing.assert_array_equal(face_colors[0], [100, 100, 100, 255])

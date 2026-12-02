@@ -4,17 +4,19 @@ from time import time
 
 import numpy as np
 import pandas as pd
-import trimesh
 from dask.base import compute
 from dask.delayed import delayed
 from dask.distributed import span
-from scipy.spatial import KDTree
 import os
 
 import organelle_morphology
+from organelle_morphology.mcs_geometry import (
+    get_mesh_geometry,
+    min_dist_upper,
+    pair_patches,
+)
 from organelle_morphology.util import (
     block_to_coords,
-    boxes_overlap,
     get_neighboring_chunks,
 )
 
@@ -26,18 +28,60 @@ MAX_ORGS_PER_DOMAIN = 500
 
 
 def get_min_dist(args):
+    """Bidirectional vertex-to-surface bounds for one organelle pair.
+
+    ``d_AB`` is the smallest exact distance from a vertex of mesh A to the
+    surface of mesh B, ``d_BA`` the same with the roles swapped. ``d_AB``
+    overestimates the true surface-to-surface minimum by at most ``h_A``, A's
+    sampling radius; ``d_BA`` by at most ``h_B``. The stored
+    ``min(d_AB, d_BA)`` therefore has an error of at most
+    ``max(h_A, h_B)``, while
+
+    ``max(d_AB - h_A, d_BA - h_B, 0)``
+
+    is a rigorous lower bound (``h`` = sampling radius of the respective
+    mesh). The lower bound is clamped at zero because surface distances are
+    non-negative; this also keeps zero a valid, distinguishable bound.
+
+    Args:
+        args: ``(id_1, id_2, mesh_1, mesh_2, max_dist)``.
+
+    Returns:
+        tuple: ``((id_1, id_2), upper, lower)``. ``upper`` is ``nan`` when the
+        pair lies beyond ``max_dist`` (the matrix stores it as ``-1``); the
+        lower bound is kept so the pair gate can still rule the pair in.
+    """
     id_1, id_2, mesh_1, mesh_2, max_dist = args
-    mcs_calculator = MembraneContactSiteCalculator()
-    mcs_calculator.search_mcs(id_1, id_2, mesh_1, mesh_2, max_dist)
-    return (id_1, id_2), mcs_calculator.min_distance
+    geometry_1 = get_mesh_geometry(mesh_1)
+    geometry_2 = get_mesh_geometry(mesh_2)
+    d_1, d_2 = min_dist_upper(geometry_1, geometry_2)
+    upper = min(d_1, d_2)
+    lower = max(
+        d_1 - geometry_1.sampling_radius,
+        d_2 - geometry_2.sampling_radius,
+        0.0,
+    )
+    # Keep the historical matrix semantics: pairs beyond max_dist stay
+    # uncomputed (-1) instead of storing an out-of-band distance.
+    if max_dist is not None and upper > max_dist:
+        upper = np.nan
+    if not np.isfinite(upper):
+        upper = np.nan
+    if not np.isfinite(lower):
+        lower = np.nan
+    return (id_1, id_2), upper, lower
 
 
-def _check_overlap(box, bounding_boxes):
-    is_in = np.empty((len(bounding_boxes),), dtype=bool)
-    for i, org_bb in enumerate(bounding_boxes):
-        is_in[i] = boxes_overlap(box, org_bb)
+def _check_overlap(box, mins, maxs):
+    """Boolean mask: which axis-aligned boxes overlap ``box``.
 
-    return is_in
+    ``mins``/``maxs`` are the lower and upper corners of all boxes, one row
+    per box, so the whole mask is built without a Python loop.
+    """
+    if len(mins) == 0:
+        return np.zeros((0,), dtype=bool)
+    lower, upper = np.asarray(box[0]), np.asarray(box[1])
+    return np.all((maxs >= lower) & (mins <= upper), axis=1)
 
 
 @delayed
@@ -73,24 +117,27 @@ def chunk_domain_masks(organelles, domain_idxs, dshape):
             and chunks are paired, so the mask index always refers to the
             domain it was built from, even if domains are dropped or reordered.
     """
+    # invert the chunk -> organelle relation once instead of scanning every
+    # organelle's chunk list for every domain and neighbour
+    chunk_to_orgs = {}
+    for org_index, org in enumerate(organelles):
+        for chunk in set(org.chunks):
+            chunk_to_orgs.setdefault(tuple(chunk), []).append(org_index)
+
     domain_masks = []
     for idx in domain_idxs:
+        idx = tuple(idx)
         neighbor_chunks = get_neighboring_chunks(idx, dshape)
-        has_org_in_center = False
-        mask = []
-        for org in organelles:
-            # in central block of domain:
-            if idx in org.chunks:
-                mask.append(True)
-                has_org_in_center = True
-            # in neighbor block of domain:
-            elif any([nb in org.chunks for nb in neighbor_chunks]):
-                mask.append(True)
-            # not in domain:
-            else:
-                mask.append(False)
-        if has_org_in_center:
-            domain_masks.append((mask, neighbor_chunks))
+        center_orgs = chunk_to_orgs.get(idx)
+        if not center_orgs:
+            continue
+        member_orgs = set(center_orgs)
+        for chunk in neighbor_chunks:
+            member_orgs.update(chunk_to_orgs.get(chunk, ()))
+
+        mask = np.zeros(len(organelles), dtype=bool)
+        mask[list(member_orgs)] = True
+        domain_masks.append((mask.tolist(), neighbor_chunks))
     return domain_masks
 
 
@@ -157,13 +204,22 @@ def make_domains(
     logger.debug(f"bounding_boxes {len(bounding_boxes)}")
     logger.debug("bounding boxes finished, stating overlap calculations")
 
+    # corners once, so each pool task carries two small (n, 3) arrays instead
+    # of pickling the full nested bounding box structure
+    bounds = np.asarray(bounding_boxes, dtype=np.float64)
+    if bounds.size:
+        mins = np.ascontiguousarray(bounds[:, 0, :])
+        maxs = np.ascontiguousarray(bounds[:, 1, :])
+    else:
+        mins = np.empty((0, 3), dtype=np.float64)
+        maxs = np.empty((0, 3), dtype=np.float64)
+
     tasks = []
     for x, y, z in zip(xg, yg, zg):
         start = np.array((x, y, z))
         end = start + cube_size
         box = (start, end)
-        tasks.append((box, bounding_boxes))
-    # masks = list(map(lambda b: _check_overlap(b, bounding_boxes), tasks))
+        tasks.append((box, mins, maxs))
     t0 = time()
     n_procs = 100  # manually adjusted
     if os.name == "nt":
@@ -180,222 +236,38 @@ def make_domains(
     return filtered_masks
 
 
-class MembraneContactSiteCalculator:
-    def search_mcs(self, id_1, id_2, mesh_1, mesh_2, max_dist=None):
-        """
-        first search the entire membrane surface that is facing the other organelle
-        we do this by first performing a kd-tree search to find the nearest vertices.
-        Then we filter the vertices based on the dot product of the normal vectors
-        of the two meshes.
-        This will give us the vertices that are facing the other organelle.
-
-
-        Args:
-            id_1 (int): The ID of the first organelle.
-            id_2 (int): The ID of the second organelle.
-            mesh_1 (Mesh, optional): The mesh of the first organelle.
-            mesh_2 (Mesh, optional): The mesh of the second organelle.
-            If not provided, it will be retrieved from the project.
-
-        """
-        self._repair_meshes(mesh_1, mesh_2)
-
-        watertight = True
-        if len(mesh_1.vertices) < len(mesh_2.vertices):
-            if mesh_2.is_watertight:
-                ordering = 1
-            elif mesh_1.is_watertight:
-                ordering = 0
-            else:
-                # both not watertight -> smaller as target
-                ordering = 1
-                watertight = False
-        elif mesh_1.is_watertight:
-            ordering = 0
-        elif mesh_2.is_watertight:
-            ordering = 1
-        else:
-            # both not watertight -> smaller as target
-            ordering = 0
-            watertight = False
-
-        if ordering:
-            mesh_source = mesh_2
-            mesh_target = mesh_1
-            id_source = id_2
-            id_target = id_1
-        else:
-            mesh_source = mesh_1
-            mesh_target = mesh_2
-            id_source = id_1
-            id_target = id_2
-
-        self.id_source = id_source
-        self.id_target = id_target
-        self.mesh_source = mesh_source
-        self.mesh_target = mesh_target
-
-        if watertight:
-            distance, index_source = mesh_source.nearest.vertex(mesh_target.vertices)
-        else:
-            source_tree = KDTree(mesh_source.vertices)
-            distance, index_source = source_tree.query(mesh_target.vertices, k=1)
-
-        # skip rest of calculation if min distance too big
-        if max_dist is not None and min(distance) > max_dist:
-            self.distances = np.array([])
-            self.index_source = np.array([])
-            self.index_target = np.array([])
-            self.normals_source = np.array([])
-            self.normals_target = np.array([])
-            self.dot_products = np.array([])
-            return
-
-        self.distances = distance
-        self.index_source: np.ndarray = index_source
-        self.index_target: np.ndarray = np.asarray((range(len(mesh_target.vertices))))
-
-        self.normals_source = mesh_source.vertex_normals[index_source]
-        self.normals_target = mesh_target.vertex_normals
-
-        self.dot_products = np.einsum(
-            "ij,ij->i", self.normals_source, self.normals_target
-        )
-
-        # some of the meshes have inverted normal vectors,
-        # i think this can happen when the meshes are not watertight at the cell borders
-        # this means that sometimes we have to search for a negative dot product
-        # and other times for a positive.
-        # To determine which one to search for, we calculate the mean distance for both cases
-        # and choose the one with the smaller mean distance.
-
-        _normal_dists = [
-            self.distances[i]
-            for i in range(len(self.distances))
-            if self.dot_products[i] < 0
-        ]
-        mean_distance_normal = np.nan
-        if _normal_dists:
-            mean_distance_normal = np.mean(_normal_dists)
-
-        _inverse_dists = [
-            self.distances[i]
-            for i in range(len(self.distances))
-            if self.dot_products[i] > 0
-        ]
-        mean_distance_inverse = np.nan
-        if _inverse_dists:
-            mean_distance_inverse = np.mean(_inverse_dists)
-
-        if mean_distance_normal < mean_distance_inverse or np.isnan(
-            mean_distance_inverse
-        ):
-            self._filter_distances(lambda i: self.dot_products[i] < 0)
-        else:
-            self._filter_distances(lambda i: self.dot_products[i] > 0)
-
-    def analyze_mcs(self, mcs_label: str, max_distance: float, min_distance=0.0):
-        """After searching the entire surface we now filter only the area we are interested in
-
-        Args:
-            mcs_label (str): label of this mcs search
-            max_distance (float): Maximum distance to the other organelle
-            min_distance (float, optional): minimum distance. Defaults to 0.
-
-        Raises:
-            ValueError: search_mcs must be performed first.
-        """
-
-        self.mcs_label = mcs_label
-
-        filtered_indices = [
-            i
-            for i in range(len(self.distances))
-            if min_distance <= self.distances[i] <= max_distance
-        ]
-
-        self._vertices_index_source = self.index_source[filtered_indices]
-        self._vertices_index_target = self.index_target[filtered_indices]
-
-        self._vertices_source = self.mesh_source.vertices[self._vertices_index_source]
-        self._vertices_target = self.mesh_target.vertices[self._vertices_index_target]
-
-        faces_source = np.nonzero(
-            np.any(np.isin(self.mesh_source.faces, self._vertices_index_source), axis=1)
-        )
-        faces_target = np.nonzero(
-            np.any(np.isin(self.mesh_target.faces, self._vertices_index_target), axis=1)
-        )
-
-        area_source = self.mesh_source.area_faces[faces_source].sum()
-        area_target = self.mesh_target.area_faces[faces_target].sum()
-
-        self._distances = self.distances[filtered_indices]
-        self._area_source = area_source
-        self._area_target = area_target
-
-    def _filter_distances(self, filter_func):
-        # depending on the normal orientation, we need to filter the distances differently
-        filtered_indices = [i for i in range(len(self.distances)) if filter_func(i)]
-        self.distances = self.distances[filtered_indices]
-        self.index_source = self.index_source[filtered_indices]
-        self.index_target = self.index_target[filtered_indices]
-        self.normals_source = self.normals_source[filtered_indices]
-        self.normals_target = self.normals_target[filtered_indices]
-        self.dot_products = self.dot_products[filtered_indices]
-
-    @property
-    def min_distance(self):
-        if len(self.distances) == 0:
-            # this can sometimes happen, not sure why
-            return np.nan
-
-        return np.min(self.distances)
-
-    @property
-    def mcs_target(self):
-        if self.mcs_label is None:
-            raise ValueError(
-                "No MCS found. Please run 'search_mcs' and 'analyze_mcs' first."
-            )
-
-        return {
-            "self_id": self.id_target,
-            "partner_id": self.id_source,
-            "mcs_label": self.mcs_label,
-            "vertices_index": self._vertices_index_target,
-            "distances": self._distances,
-            "area": self._area_target,
-        }
-
-    @property
-    def mcs_source(self):
-        if self.mcs_label is None:
-            raise ValueError(
-                "No MCS found. Please run 'search_mcs' and 'analyze_mcs' first."
-            )
-
-        return {
-            "self_id": self.id_source,
-            "partner_id": self.id_target,
-            "mcs_label": self.mcs_label,
-            "vertices_index": self._vertices_index_source,
-            "distances": self._distances,
-            "area": self._area_source,
-        }
-
-    def _repair_meshes(self, mesh_source, mesh_target):
-        for mesh in [mesh_source, mesh_target]:
-            trimesh.repair.fix_inversion(mesh)
-            trimesh.repair.fix_winding(mesh)
-            trimesh.repair.fix_normals(mesh)
-
-
 def generate_distance_matrix(
     project: "organelle_morphology.Project",
     domain_decomposition=True,
     chunk_dd=False,
 ) -> pd.DataFrame:
+    """Compute (and cache) the pairwise organelle distance matrix.
+
+    The returned matrix holds, for every computed pair, the minimum of the two
+    bidirectional vertex-to-surface minima (``min(d_AB, d_BA)``). That value is
+    an **upper bound** on the true surface-to-surface minimum: ``d_AB`` alone
+    errs by at most ``h_A`` and ``d_BA`` by at most ``h_B``, so the minimum
+    errs by at most ``max(h_A, h_B)`` (``h`` = a mesh's sampling radius).
+    Entries are ``-1`` when the pair was not evaluated (domain decomposition)
+    or lies beyond ``max_distance``.
+
+    Beside the upper-bound matrix, a second cached DataFrame
+    (``cache["distance_matrix_lower"]``) holds the rigorous lower bound
+    ``max(d_AB - h_A, d_BA - h_B, 0)`` for every evaluated pair. The pair gate
+    in :func:`generate_mcs` uses it to decide whether a pair can possibly come
+    within ``max_distance``. Both caches are keyed by ``max_distance_computed``;
+    a cache that predates the lower matrix is recomputed.
+
+    Args:
+        project: project holding organelles and the mesh cache.
+        domain_decomposition: restrict pair calculations to overlapping
+            spatial domains (default) instead of all-to-all.
+        chunk_dd: use the chunk-grid domain decomposition path.
+
+    Returns:
+        pandas.DataFrame: symmetric upper-bound distance matrix indexed by
+        organelle id, in micrometres.
+    """
     cache = project.cache
     max_dist = project.max_distance
     max_cached = 0
@@ -412,9 +284,13 @@ def generate_distance_matrix(
     if "max_distance_computed" in cache:
         max_cached = cache["max_distance_computed"]
 
-    if (
-        "distance_matrix" not in cache or not project.use_cache
-    ) or max_dist > max_cached:
+    cache_complete = (
+        "distance_matrix" in cache
+        and "distance_matrix_lower" in cache
+        and project.use_cache
+        and max_dist <= max_cached
+    )
+    if not cache_complete:
         project.logger.info("Initializing distance matrix")
 
         organelles = np.array(project.organelles)
@@ -426,13 +302,6 @@ def generate_distance_matrix(
 
         project.logger.info("Calculating distance matrix")
         num_rows = len(meshes)
-
-        distance_matrix = np.ones((num_rows, num_rows)) * -1
-        distance_df = pd.DataFrame(
-            distance_matrix,
-            index=organelles_ids,
-            columns=organelles_ids,
-        )
 
         if domain_decomposition and not chunk_dd:
             # domain decomposition into chunks of
@@ -541,12 +410,47 @@ def generate_distance_matrix(
             t1 = time()
 
         project.logger.debug(f"Min distances calculated in: {t1 - t0} s")
-        for res in results:
-            distance_df.loc[res[0]] = res[1]
-            distance_df.loc[res[0][::-1]] = res[1]
-        distance_df.fillna(-1, inplace=True)
+
+        # Fill both matrices by index arrays. A pair can appear in several
+        # overlapping domains; duplicate writes are identical values.
+        id_to_index = {org_id: i for i, org_id in enumerate(organelles_ids)}
+        upper_values = np.full((num_rows, num_rows), -1.0)
+        lower_values = np.full((num_rows, num_rows), -1.0)
+        if results:
+            rows = np.fromiter(
+                (id_to_index[res[0][0]] for res in results),
+                dtype=np.intp,
+                count=len(results),
+            )
+            columns = np.fromiter(
+                (id_to_index[res[0][1]] for res in results),
+                dtype=np.intp,
+                count=len(results),
+            )
+            upper = np.fromiter(
+                (res[1] for res in results), dtype=np.float64, count=len(results)
+            )
+            lower = np.fromiter(
+                (res[2] for res in results), dtype=np.float64, count=len(results)
+            )
+            upper_values[rows, columns] = upper
+            upper_values[columns, rows] = upper
+            lower_values[rows, columns] = lower
+            lower_values[columns, rows] = lower
+
+        distance_df = pd.DataFrame(
+            np.where(np.isnan(upper_values), -1.0, upper_values),
+            index=organelles_ids,
+            columns=organelles_ids,
+        )
+        lower_df = pd.DataFrame(
+            np.where(np.isnan(lower_values), -1.0, lower_values),
+            index=organelles_ids,
+            columns=organelles_ids,
+        )
 
         cache["distance_matrix"] = distance_df
+        cache["distance_matrix_lower"] = lower_df
         cache["max_distance_computed"] = max_dist
 
     else:
@@ -556,6 +460,26 @@ def generate_distance_matrix(
     return cache["distance_matrix"]
 
 
+def _all_organelles(project):
+    """Every instantiated organelle, including blacklisted ones.
+
+    ``project.organelles`` applies the permanent blacklist, but a blacklisted
+    organelle can still carry patches from an earlier run and would show them
+    again once un-blacklisted, so the overwrite path must clear those too.
+    """
+    sources = getattr(project, "sources", None)
+    if not sources:
+        yield from getattr(project, "organelles", [])
+        return
+    seen = set()
+    for source in sources.values():
+        source.instantiate_organelles()
+        for organelle in source._organelles.values():
+            if organelle.id not in seen:
+                seen.add(organelle.id)
+                yield organelle
+
+
 def generate_mcs(
     project,
     ids_filter_1: str,
@@ -563,6 +487,7 @@ def generate_mcs(
     max_distance: float,
     min_distance: float = 0,
     overwrite=False,
+    subdivision_depth: int = 3,
 ) -> str:
     """Generates the MCS (Membrane Contact Site) pairs for a given project.
     The MCSs are calculated between two sets of organelles, defined by the
@@ -582,6 +507,10 @@ def generate_mcs(
 
         overwrite (bool, optional): Whether to overwrite existing MCS data.
             Defaults to False.
+        subdivision_depth (int, optional): Maximum midpoint refinement depth
+            for faces straddling a band/facing boundary. Defaults to 3, the
+            documented accuracy setting; raising it refines boundary areas
+            further at 4x the leaves per level.
 
     Returns:
         str: The label of this MCS search
@@ -592,8 +521,38 @@ def generate_mcs(
     label_1 = ids_filter_1.replace("*", "")
     label_2 = ids_filter_2.replace("*", "")
     mcs_label = f"{min_distance}-{max_distance},{label_1}-{label_2}"
-    if project._mcs_labels.get(mcs_label) and not overwrite:
+
+    # The label drops the '*' wildcards, so distinct filters (e.g. "mito*" and
+    # "mito") can map to the same label. Reuse a result only when the stored
+    # run used the same settings; otherwise recompute and replace it, never
+    # show patches from an older, different query.
+    stored = project._mcs_labels.get(mcs_label)
+    settings_match = stored is not None and all(
+        stored.get(key) == value
+        for key, value in (
+            ("ids_filter_1", ids_filter_1),
+            ("ids_filter_2", ids_filter_2),
+            ("min_distance", min_distance),
+            ("max_distance", max_distance),
+            ("subdivision_depth", subdivision_depth),
+        )
+    )
+    if settings_match and not overwrite:
         return mcs_label
+
+    # Reaching this point means the result is missing or was computed with
+    # different settings. Replace, never append: drop every organelle's
+    # in-memory patches for this label and unregister its aggregate records
+    # before recomputing. A cache invalidation clears ``_mcs_labels`` without
+    # touching the patches, so this must not depend on ``stored`` being set.
+    for organelle in _all_organelles(project):
+        organelle.clear_mcs(mcs_label)
+    project._mcs_labels.pop(mcs_label, None)
+    registry = getattr(project, "registry", None)
+    if registry is not None:
+        for record in list(registry.get_by_type("McsData")):
+            if record.meta.mcs_label == mcs_label:
+                registry.clear_record(record)
     mcs_meta = {
         "ids_filter_1": ids_filter_1,
         "ids_filter_2": ids_filter_2,
@@ -604,33 +563,36 @@ def generate_mcs(
     ids_1 = project.get_organelle_ids(ids_filter_1)
     ids_2 = project.get_organelle_ids(ids_filter_2)
     distance_matrix = project.distance_matrix
+    distance_lower = project.cache["distance_matrix_lower"]
 
-    # filter dataframe and get row, column where the distance is between min_distance and max_distance
-    rows, columns = np.where(
-        (distance_matrix >= min_distance) & (distance_matrix <= max_distance)
+    # A pair can only be excluded when it provably lies beyond max_distance:
+    # gate on the rigorous lower bound, never on the upper-bound matrix and
+    # never on min_distance (the band filters surface points inside the
+    # geometry core). -1/NaN mark uncomputed entries and are not distances.
+    lower_values = distance_lower.to_numpy(dtype=np.float64, copy=False)
+    candidate = (
+        np.isfinite(lower_values)
+        & (lower_values >= 0.0)
+        & (lower_values <= max_distance)
+    )
+    rows, columns = np.nonzero(np.triu(candidate, k=1))
+
+    matrix_ids = np.asarray(distance_matrix.index)
+    in_filter_1 = np.isin(matrix_ids, ids_1)
+    in_filter_2 = np.isin(matrix_ids, ids_2)
+    pair_mask = (in_filter_1[rows] & in_filter_2[columns]) | (
+        in_filter_2[rows] & in_filter_1[columns]
     )
 
-    # generate the pairs of organelles
-    pairs = set()
-    for i, j in zip(rows, columns):
-        org_1_id = distance_matrix.index[i]
-        org_2_id = distance_matrix.columns[j]
-
-        if org_1_id == org_2_id:
-            continue
-
-        if org_1_id not in ids_1 or org_2_id not in ids_2:
-            continue
-
-        pairs.add(tuple(sorted([org_1_id, org_2_id])))
+    pairs = [
+        tuple(sorted((matrix_ids[i], matrix_ids[j])))
+        for i, j in zip(rows[pair_mask], columns[pair_mask])
+    ]
 
     project.logger.info(f"Found {len(pairs)} pairs of organelles to calculate MCS")
 
-    meshes = {}
-    for ids in pairs:
-        for ind in ids:
-            if ind not in meshes:
-                meshes[ind] = project.get_organelles(ind)[0].mesh
+    needed_ids = {org_id for pair in pairs for org_id in pair}
+    meshes = {org_id: project.get_organelles(org_id)[0].mesh for org_id in needed_ids}
 
     tasks = {}
     for id_1, id_2 in pairs:
@@ -642,8 +604,9 @@ def generate_mcs(
             meshes[id_2],
             max_distance,
             min_distance,
+            subdivision_depth,
         )
-        tasks[id_1 + id_2] = mcs_calc_delayed
+        tasks[(id_1, id_2)] = mcs_calc_delayed
 
     logger.debug(f"Running {len(tasks)} mcs calculations..")
     results = compute(tasks)[0]
@@ -651,33 +614,59 @@ def generate_mcs(
 
     org_ids = set()
     t0 = time()
+    empty_pairs = 0
     for id_1, id_2 in pairs:
+        mcs_source, mcs_target = results[(id_1, id_2)]
         org1 = project.get_organelles(id_1)[0]
         org2 = project.get_organelles(id_2)[0]
-        org_ids.add(id_1)
-        org_ids.add(id_2)
-
-        mcs_source, mcs_target = results[id_1 + id_2]
-
-        # add mcs to organelle
         if org1.id == mcs_source["self_id"]:
-            org1.add_mcs(mcs_source, mcs_meta)
-            org2.add_mcs(mcs_target, mcs_meta)
+            mcs_1, mcs_2 = mcs_source, mcs_target
         else:
-            org1.add_mcs(mcs_target, mcs_meta)
-            org2.add_mcs(mcs_source, mcs_meta)
+            mcs_1, mcs_2 = mcs_target, mcs_source
 
-    for org_id in org_ids:
-        org = project.get_organelles(org_id)[0]
-        org.calc_mcs_dict_entry(mcs_label)
-    logger.debug(f"Transfered mcs to organelles in {time() - t0}")
+        # The two sides of an apposition are independent: one side may have no
+        # facing surface point in the band while the other does. Store each
+        # side on its own and only skip the pair when both are empty.
+        added = False
+        if mcs_1["patches"]:
+            org1.add_mcs(mcs_1, mcs_meta)
+            org_ids.add(id_1)
+            added = True
+        if mcs_2["patches"]:
+            org2.add_mcs(mcs_2, mcs_meta)
+            org_ids.add(id_2)
+            added = True
+        if not added:
+            # The conservative gate also yields pairs without any in-band
+            # surface point; they do not form an MCS on either side.
+            empty_pairs += 1
+    if empty_pairs:
+        logger.debug(f"Skipped {empty_pairs} gated pairs without an MCS")
 
     project._mcs_labels[mcs_label] = {
         "max_distance": max_distance,
         "min_distance": min_distance,
+        "ids_filter_1": ids_filter_1,
+        "ids_filter_2": ids_filter_2,
+        "subdivision_depth": subdivision_depth,
         "organelles": org_ids,
     }
+
+    for org_id in org_ids:
+        org = project.get_organelles(org_id)[0]
+        org.calc_mcs_dict_entry(mcs_label, mcs_meta)
+    logger.debug(f"Transfered mcs to organelles in {time() - t0}")
     return mcs_label
+
+
+def _mcs_patch_dict(mcs_label, self_id, partner_id, patches):
+    """Per-side MCS result: identity plus the side's patch list."""
+    return {
+        "self_id": self_id,
+        "partner_id": partner_id,
+        "mcs_label": mcs_label,
+        "patches": patches,
+    }
 
 
 @delayed
@@ -689,11 +678,19 @@ def calc_mcs_delayed(
     mesh_2,
     max_dist,
     min_dist,
+    # Depth 3 is the documented accuracy setting; its cost on the largest
+    # benchmark pair was accepted (ADR 0002), so it stays the default.
+    subdivision_depth=3,
 ):
-    mcs_calculator = MembraneContactSiteCalculator()
-    mcs_calculator.search_mcs(id_1, id_2, mesh_1, mesh_2, max_dist)
-    mcs_calculator.analyze_mcs(mcs_label, max_distance=max_dist, min_distance=min_dist)
-
-    mcs_source = mcs_calculator.mcs_source
-    mcs_target = mcs_calculator.mcs_target
-    return mcs_source, mcs_target
+    patches_1, patches_2 = pair_patches(
+        id_1,
+        id_2,
+        mesh_1,
+        mesh_2,
+        min_dist,
+        max_dist,
+        subdivision_depth,
+    )
+    mcs_1 = _mcs_patch_dict(mcs_label, id_1, id_2, patches_1)
+    mcs_2 = _mcs_patch_dict(mcs_label, id_2, id_1, patches_2)
+    return mcs_1, mcs_2

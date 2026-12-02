@@ -115,8 +115,11 @@ def test_add_source(synthetic_data, client):
 
 def test_add_source_wrong_source(synthetic_data, client):
     project = Project(synthetic_data[0], client=client)
+    project._mcs_labels["0.0-0.1,-"] = {"organelles": set()}
     with pytest.raises(FileNotFoundError):
         project.add_source("wrong_source", "mito")
+    # A source that fails to load must not invalidate existing MCS results.
+    assert "0.0-0.1,-" in project._mcs_labels
 
 
 def test_skeletonize_wavefront(mocker, project_with_sources):
@@ -202,6 +205,86 @@ def test_show_highlight(project_with_sources, mocker):
     colors2 = np.unique(to_show[0].visual.vertex_colors, axis=0)
     assert len(colors2) == 1
     assert np.any(colors[0] != colors2[0])
+
+
+def test_show_mcs_shows_requested_label(project_with_sources, mocker):
+    """Showing an MCS must not silently start another (all-to-all) search."""
+    p: Project = project_with_sources
+    mocker.patch("organelle_morphology.project.show")
+    search = mocker.patch.object(p, "search_mcs")
+    label = "0.0-0.05,mito-er"
+    p._mcs_labels[label] = {
+        "max_distance": 0.05,
+        "min_distance": 0.0,
+        "ids_filter_1": "mito*",
+        "ids_filter_2": "er*",
+        "subdivision_depth": 3,
+        "organelles": {"mito_0015"},
+    }
+
+    p.show(mcs_label=label)
+
+    search.assert_not_called()
+
+
+def test_show_mcs_forwards_id_filters(project_with_sources, mocker):
+    """A band-only MCS view passes the user's filters to the search."""
+    p: Project = project_with_sources
+    mocker.patch("organelle_morphology.project.show")
+    search = mocker.patch.object(p, "search_mcs")
+    label = "0.0-0.05,mito-er"
+    p._mcs_labels[label] = {
+        "max_distance": 0.05,
+        "min_distance": 0.0,
+        "organelles": set(),
+    }
+    search.return_value = label
+
+    p.show(mcs_max=0.05, mcs_ids_filter_1="mito*", mcs_ids_filter_2="er*")
+
+    search.assert_called_once_with(
+        max_distance=0.05,
+        min_distance=0.0,
+        ids_filter_1="mito*",
+        ids_filter_2="er*",
+    )
+
+
+def test_show_mcs_unknown_label_raises(project_with_sources, mocker):
+    p: Project = project_with_sources
+    mocker.patch("organelle_morphology.project.show")
+    with pytest.raises(ValueError, match="Unknown MCS label"):
+        p.show(mcs_label="does-not-exist")
+
+
+def test_show_opacity_keeps_face_color_model(project_with_sources, mocker):
+    """Opacity must not convert face colors to averaged vertex colors."""
+    p: Project = project_with_sources
+    mock_util_show = mocker.patch("organelle_morphology.project.show")
+
+    p.show(opacity=0.3)
+
+    mesh = mock_util_show.call_args[0][0][0]
+    assert mesh.visual.kind == "face"
+    assert np.all(mesh.visual.face_colors[:, 3] == int(0.3 * 255))
+
+
+def test_source_cache_clear_invalidates_mcs_results(project_with_sources):
+    """Recreated organelles carry no patches, so cached labels are stale.
+
+    The in-memory patch lists must go with the labels: otherwise a later run
+    of the same label finds no registry entry and appends to the leftovers.
+    """
+    p: Project = project_with_sources
+    label = "0.0-0.1,-"
+    p._mcs_labels[label] = {"organelles": {"mito_0015"}}
+    org = p.get_organelles("mito_0015")[0]
+    org._mcs[label] = {"er_9001": []}
+
+    p.sources["synth_data"].clear_memory_cache()
+
+    assert p._mcs_labels == {}
+    assert org.mcs == {}
 
 
 def test_show_domain_box_off(project_with_sources, mocker):
