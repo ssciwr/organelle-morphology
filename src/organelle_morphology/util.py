@@ -729,11 +729,22 @@ def sample_skeleton(skeleton, path_sample_dist: float = 0.1):
     return _sampled_skeleton
 
 
-def get_skeleton_info(skeleton):
+def get_skeleton_info(skeleton) -> dict:
+    """Summarize a skeleton graph and its radius information.
+
+    Returns an empty dict when the skeleton has no graph nodes, so callers can
+    skip recording it instead of constructing invalid statistics. A graph with
+    nodes but no edges (a single-vertex skeleton) is valid and reports zero
+    lengths rather than NaN.
+
+    ``skeleton.radius`` is a one-dimensional array of per-node radii. Taking
+    ``radius[0]`` would reduce it to the first node only, yielding a wrong mean
+    and always a standard deviation of zero.
+    """
     skeleton_info = {}
     graph = skeleton.get_graph()
     if len(graph.nodes) == 0:
-        return 0
+        return skeleton_info
 
     skeleton_info["num_nodes"] = len(graph.nodes)
     skeleton_info["num_branch_points"] = len(
@@ -742,17 +753,28 @@ def get_skeleton_info(skeleton):
     skeleton_info["end_points"] = len(
         [node for node, degree in graph.degree() if degree == 1]
     )
-    skeleton_info["total_length"] = sum(
-        d["weight"] for u, v, d in graph.edges(data=True)
-    )
-    skeleton_info["longest_path"] = networkx.dag_longest_path_length(graph)
 
     lengths = [d["weight"] for u, v, d in graph.edges(data=True)]
-    skeleton_info["mean_length"] = np.mean(lengths)
-    skeleton_info["std_length"] = np.std(lengths)
+    skeleton_info["total_length"] = float(np.sum(lengths))
+    if lengths:
+        skeleton_info["longest_path"] = networkx.dag_longest_path_length(graph)
+        skeleton_info["mean_length"] = float(np.mean(lengths))
+        skeleton_info["std_length"] = float(np.std(lengths))
+    else:
+        skeleton_info["longest_path"] = 0.0
+        skeleton_info["mean_length"] = 0.0
+        skeleton_info["std_length"] = 0.0
 
-    skeleton_info["mean_radius"] = np.mean(skeleton.radius[0])
-    skeleton_info["std_radius"] = np.std(skeleton.radius[0])
+    try:
+        radii = np.asarray(skeleton.radius, dtype=float).ravel()
+    except (AttributeError, ValueError):
+        radii = np.array([])
+    if radii.size:
+        skeleton_info["mean_radius"] = float(np.mean(radii))
+        skeleton_info["std_radius"] = float(np.std(radii))
+    else:
+        skeleton_info["mean_radius"] = np.nan
+        skeleton_info["std_radius"] = np.nan
     return numpy_to_python(skeleton_info)
 
 

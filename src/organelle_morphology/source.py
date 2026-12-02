@@ -103,10 +103,33 @@ def _source_cache_name(cs: dict) -> str:
     return name
 
 
+def _clean_up_skeleton(skel, theta: float) -> str:
+    """Run skeletor's optional post-processing and report skipped steps.
+
+    ``skeletor.post.clean_up`` bundles twig pruning with a recentering step
+    that requires the optional ``ncollpyde`` dependency. Skeleton radii and
+    records are still valid without recentering, so a missing optional package
+    (or any other cleanup failure) must not discard the whole skeleton. The
+    twig pruning part does not need ``ncollpyde`` and is attempted separately.
+    """
+    try:
+        sk.post.clean_up(skel, inplace=True, theta=theta)
+        return ""
+    except Exception as e:
+        message = f"Skeleton cleanup skipped ({e}). "
+        try:
+            from skeletor.post.postprocessing import drop_parallel_twigs
+
+            drop_parallel_twigs(skel, theta=theta, inplace=True)
+        except Exception:
+            pass
+        return message
+
+
 @dataclass(frozen=True)
 class SkeletonMetaData(PropertyBlock):
     organelle_id: str
-    method: Literal["wavefront", "vertex_cluster"]
+    method: Literal["wavefront", "vertex_clusters"]
     theta: float
     path_sample_dist: float
     waves: Optional[int] = None
@@ -1203,9 +1226,12 @@ class DataSource:
             result = [None, ""]
             try:
                 fixed_mesh = sk.pre.fix_mesh(mesh)
-            except IndexError as e:
+            except Exception as e:
+                # A single malformed mesh must not abort the whole batch: fall
+                # back to the unrepaired mesh and let skeletonization try.
                 result[1] += (
-                    f"Could not fix mesh in skeleton generation for {label} with error {e}"
+                    f"Could not fix mesh in skeleton generation for {label} "
+                    f"with error {e}. "
                 )
                 fixed_mesh = mesh
 
@@ -1237,7 +1263,13 @@ class DataSource:
                     result[1] += f"Unknown skeletonize_type: {skeletonization_type}"
                     return result
 
-                sk.post.clean_up(skel, inplace=True, theta=theta)
+                # Cleaning is optional post-processing. In particular, its
+                # recentering step requires the optional ``ncollpyde``
+                # dependency; without the fallback a missing optional package
+                # would silently discard every skeleton and therefore every
+                # SkeletonData record.
+                result[1] += _clean_up_skeleton(skel, theta)
+
                 sk.post.radii(skel, method="knn")
 
                 # if no skeleton can be created just skip this
@@ -1250,7 +1282,11 @@ class DataSource:
                 )
 
                 # reset skeleton info for new calculation
-                skeleton_info = SkeletonData(**get_skeleton_info(skel))
+                skeleton_info = get_skeleton_info(skel)
+                if not skeleton_info:
+                    result[1] += f"No graph information for skeleton {label}"
+                    return result
+                skeleton_info = SkeletonData(**skeleton_info)
                 result[1] += f"Generated skeleton for {label}"
                 result[0] = (skel, skeleton_info, sampled_skeleton, label)
 
