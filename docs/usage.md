@@ -88,6 +88,7 @@ If empty, the color is unchanged
 * Curvature: Color the mesh by its local curvature.
 * Color individual organelles: Each organelle instance is colored differently.
 * MCS: Membrane contact site. See below for an explanation of all options.
+* MCS background: "type" or "gray": color of the mesh where **no** mcs is located. "type" colors by organelle type.
 * Box settings: Draw a box to help decide on clipping settings for higher resolution levels. Also used in `Get IDs of organelles in box`
 * Min volume: Color by a minimum volume. Everything smaller is orange, all bigger organelles are green.
 Meshes with openings are displayed gray.
@@ -100,6 +101,11 @@ Additional to the meshes, the chosen clipping box is shown, as well as an box en
 
 The (0,0,0) corner is marked with three arrows along the axes. The red one points in x direction, the green one in y direction and the blue one in z direction.
 Here x, y, z always refer to the first, second, and third dimension of the data *as it is in memory*
+
+### Organelle Type Colors
+
+Edit or reset the color for organelles by type.
+The colors are saved in the project directory in `org_type_colors.json`
 
 ### Set minimum Volume
 
