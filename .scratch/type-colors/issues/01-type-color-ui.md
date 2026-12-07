@@ -1,6 +1,6 @@
 # Type-color UI: per-type pickers and MCS background toggle
 
-Status: ready-for-agent
+Status: resolved
 Type: task
 
 ## Context
@@ -45,3 +45,30 @@ UI edits.
 - Reset restores deterministic defaults for loaded types.
 - Toggling the MCS background changes unpatched surfaces between type colors
   and neutral grey without changing patch colors.
+
+## Comments
+
+Implemented in `src/app/ui.py`:
+
+- Added `wigglystuff.ColorPicker` (wigglystuff 0.6.3, installed into `morph`)
+  and wrapped it with `mo.ui.anywidget(...)`; the selected hex is read from
+  `picker.value["color"]`.
+- The type-color controls are three marimo cells rather than one: a button
+  cell (`Apply` / `Reset` run buttons), a picker cell that rebuilds the
+  per-type pickers, and an apply cell. Marimo does not allow reading a UI
+  element's value in the cell that defines it, so `Apply` and `Reset` need to
+  be defined before the cells that react to them. Reset runs
+  `project.reset_org_type_colors()` before the pickers are rebuilt, so the
+  following render shows the reset values. Apply writes every picker value via
+  `project.set_org_type_color(...)`; nothing is written per keystroke.
+- Added `mcs_background_ui` (`"type"` default, `"grey"` option) to the
+  `show_mesh` cell and forwarded it as `mcs_background=` to `project.show(...)`.
+- `src/app/layouts/ui.grid.json` gained three trailing `{"position": null}`
+  entries for the three new cells (appended in the same order). No grid
+  positions were hand-computed; marimo auto-manages them.
+- Added a commented `# "wigglystuff",` entry to `[project] dependencies` in
+  `pyproject.toml`, following the existing commented-dependency convention.
+
+Checks: `python -m compileall src/app` passed; `marimo check src/app/ui.py`
+reports only the two pre-existing empty-cell warnings; `marimo export html`
+ran the app successfully; `pytest tests/test_type_colors.py` passed (8 tests).
