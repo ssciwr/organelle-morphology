@@ -32,4 +32,4 @@ test:
 	$(RUN) $(PYTHON) -m pytest $(PYTEST_ARGS)
 
 app:
-	$(RUN) $(PYTHON) -m organelle_morphology.cli.om_app
+	$(RUN) $(PYTHON) -m marimo edit src/app/ui.py --watch

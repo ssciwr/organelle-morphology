@@ -10,6 +10,7 @@ from organelle_morphology.organelle import (
     CURRENT_MCS_SCHEMA_VERSION,
     Mitochondrium,
 )
+from organelle_morphology.util import to_rgba
 
 from .mesh_fixtures import deep_u_mesh, icosphere
 
@@ -142,6 +143,16 @@ def test_get_mesh_mcs_colored_missing(project_with_sources):
     o = project_with_sources.get_organelles("mito_0015")[0]
     mesh = o.get_mesh_mcs_colored().compute()
     assert np.unique(mesh.visual.vertex_colors, axis=0).shape == (1, 4)
+
+
+def test_get_mesh_mcs_colored_background_override(project):
+    source = _StubSource(project, label=7, mesh=_two_triangle_mesh())
+    org = Mitochondrium(source=source, label=7)
+
+    mesh = org.get_mesh_mcs_colored(background_color="#123456").compute()
+
+    expected = np.tile(to_rgba("#123456"), (len(mesh.faces), 1))
+    np.testing.assert_array_equal(np.asarray(mesh.visual.face_colors), expected)
 
 
 def test_get_mesh_mcs_colored_uses_one_color_per_patch(project):

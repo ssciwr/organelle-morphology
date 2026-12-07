@@ -2,6 +2,7 @@ from trimesh import Trimesh
 from trimesh.path import Path3D
 from organelle_morphology.project import Project
 from organelle_morphology.records import Record
+from organelle_morphology.util import BACKGROUND_RGBA, to_rgba
 from .synthetic_data_generator import generate_synthetic_dataset
 
 import pytest
@@ -154,7 +155,10 @@ def test_show_plain(project_with_sources, mocker):
     assert isinstance(to_show[0], Trimesh)  # mesh
     assert isinstance(to_show[1], Path3D)  # box
     assert isinstance(to_show[2], Trimesh)  # axes
-    assert 15 < len(np.unique(to_show[0].visual.vertex_colors, axis=0)) < 40
+    # One organelle type: every instance shares its type color.
+    colors = np.unique(to_show[0].visual.vertex_colors, axis=0)
+    assert colors.shape == (1, 4)
+    np.testing.assert_array_equal(colors[0], to_rgba(p.get_org_type_color("mito")))
 
 
 def test_show_skeleton(project_with_sources, mocker):
@@ -255,6 +259,46 @@ def test_show_mcs_unknown_label_raises(project_with_sources, mocker):
     mocker.patch("organelle_morphology.project.show")
     with pytest.raises(ValueError, match="Unknown MCS label"):
         p.show(mcs_label="does-not-exist")
+
+
+def test_show_mcs_background_uses_type_color_by_default(project_with_sources, mocker):
+    p: Project = project_with_sources
+    mock_util_show = mocker.patch("organelle_morphology.project.show")
+    label = "0.0-0.05,-"
+    p._mcs_labels[label] = {
+        "max_distance": 0.05,
+        "min_distance": 0.0,
+        "organelles": {"mito_0015"},
+    }
+
+    p.show(mcs_label=label)
+
+    colors = np.unique(mock_util_show.call_args[0][0][0].visual.vertex_colors, axis=0)
+    assert colors.shape == (1, 4)
+    np.testing.assert_array_equal(colors[0], to_rgba(p.get_org_type_color("mito")))
+
+
+def test_show_mcs_background_can_stay_grey(project_with_sources, mocker):
+    p: Project = project_with_sources
+    mock_util_show = mocker.patch("organelle_morphology.project.show")
+    label = "0.0-0.05,-"
+    p._mcs_labels[label] = {
+        "max_distance": 0.05,
+        "min_distance": 0.0,
+        "organelles": {"mito_0015"},
+    }
+
+    p.show(mcs_label=label, mcs_background="grey")
+
+    colors = np.unique(mock_util_show.call_args[0][0][0].visual.vertex_colors, axis=0)
+    assert colors.shape == (1, 4)
+    np.testing.assert_array_equal(colors[0], BACKGROUND_RGBA)
+
+
+def test_show_rejects_unknown_mcs_background(project_with_sources, mocker):
+    mocker.patch("organelle_morphology.project.show")
+    with pytest.raises(ValueError, match="mcs_background"):
+        project_with_sources.show(mcs_background="blue")
 
 
 def test_show_opacity_keeps_face_color_model(project_with_sources, mocker):

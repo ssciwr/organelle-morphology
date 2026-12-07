@@ -233,7 +233,7 @@ class Organelle:
         """Get the mesh for this organelle"""
         return self.source.meshes[self.label]
 
-    def get_mesh_mcs_colored(self, mcs_label=None) -> Delayed:
+    def get_mesh_mcs_colored(self, mcs_label=None, background_color=None) -> Delayed:
         """Get this organelle's mesh colored by its MCS patches.
 
         Every patch of ``mcs_label`` gets its own color from a qualitative
@@ -248,11 +248,13 @@ class Organelle:
         Args:
             mcs_label: The MCS run to display. Defaults to the most recently
                 computed label if omitted.
+            background_color: Color of the unpatched faces. Defaults to the
+                neutral background grey.
 
         Returns:
             Delayed: A display mesh with the background and patch face colors.
         """
-        colored = reset_color_delayed(self.mesh)
+        colored = reset_color_delayed(self.mesh, background_color)
         if mcs_label is None:
             labels = list(self.source.project.mcs_labels)
             if len(labels) == 0:
@@ -275,6 +277,11 @@ class Organelle:
                     colored, faces_per_patch, patch_areas
                 )
         return colored
+
+    @property
+    def organelle_type(self) -> str:
+        """The organelle type this instance belongs to (e.g. ``mito``)."""
+        return self._name
 
     @property
     def id(self):
