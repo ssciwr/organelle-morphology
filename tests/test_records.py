@@ -27,6 +27,11 @@ class MockProp(PropertyBlock):
     mock_np: Optional[np.ndarray | Path]
 
 
+@dataclass(eq=False)
+class ListData(PropertyBlock):
+    values: list[float]
+
+
 def _mcs_data():
     return McsData(
         n_contacts=2,
@@ -120,6 +125,27 @@ def test_stat_save_load_np(mock_prop, mock_prop_np, tmp_path, project_with_sourc
     assert loaded_rec.meta == rec.meta
 
 
+def test_save_load_list_data_roundtrip(project_with_sources, tmp_path):
+    """List data reloads as tuple but still compares equal (sequence branch)."""
+    rec = Record(
+        data=ListData(values=[1.5, 2.5, 3.5]),
+        meta=_mcs_meta(),
+        project=project_with_sources,
+    )
+    file = tmp_path / "list_data.yaml"
+    rec.save_yaml(file)
+
+    loaded = Record.from_yaml(file)
+    fresh = Record(
+        data=ListData(values=[1.5, 2.5, 3.5]),
+        meta=_mcs_meta(),
+        project=project_with_sources,
+    )
+
+    assert isinstance(loaded.data.values, tuple)
+    assert loaded == fresh
+
+
 def test_registry_save_load_real_records(project_with_sources):
     """Test bulk saving and loading using actual production records."""
     p = project_with_sources
@@ -194,6 +220,123 @@ def test_registry_clear_record_not_found(project_with_sources):
 
     # Count should be unchanged
     assert len(p.registry.get_all()) == original_count
+
+
+def test_record_eq_non_record_values_are_unequal(project_with_sources):
+    """Non-Record values must not compare equal to a Record (issue #8)."""
+    mock_prop = MockProp(
+        mock_str="a", mock_int=5, mock_path=Path("../test_file.txt"), mock_np=None
+    )
+    rec = Record(data=mock_prop, meta=mock_prop, project=project_with_sources)
+
+    for other in (0, "x", None):
+        assert rec != other
+        assert not (rec == other)
+        assert other != rec
+        assert not (other == rec)
+    assert rec not in [0]
+    assert 0 not in [rec]
+
+
+def test_clear_record_non_record_logs_and_does_not_raise(project_with_sources, caplog):
+    """clear_record must tolerate a non-Record value instead of crashing."""
+    p = project_with_sources
+    assert p.registry.get_all() == []
+
+    with caplog.at_level(logging.WARNING):
+        p.registry.clear_record(0)  # type: ignore[arg-type]
+
+    assert "Could not unregister record" in caplog.text
+    assert p.registry.get_all() == []
+
+
+def test_same_identity_changed_data_replaces_record(project_with_sources, caplog):
+    """A same-identity re-run with new data replaces the stale in-memory entry."""
+    p = project_with_sources
+    meta = _mcs_meta()
+
+    old_data = _mcs_data()
+    new_data = _mcs_data()
+    new_data.mean_area = 9.0
+
+    old = Record(data=old_data, meta=meta, project=p)
+    new = Record(data=new_data, meta=meta, project=p)
+
+    assert old.get_hash() == new.get_hash()
+    assert old != new
+
+    p.registry.add(old)
+    with caplog.at_level(logging.INFO):
+        p.registry.add(new)
+
+    records = p.registry.get_all()
+    assert len(records) == 1
+    assert records[0] is new
+    assert records[0].data.mean_area == 9.0
+    assert p.registry.get_by_type("McsData") == [new]
+    assert p.registry.get_by_organelle("mito_0001") == [new]
+    assert "Replacing stale data" in caplog.text
+
+
+def test_duplicate_record_still_warns_and_keeps_one(project_with_sources, caplog):
+    """An identical duplicate is still a no-op warning, not a replacement."""
+    p = project_with_sources
+    rec = Record(data=_mcs_data(), meta=_mcs_meta(), project=p)
+    p.registry.add(rec)
+
+    duplicate = Record(data=_mcs_data(), meta=_mcs_meta(), project=p)
+    with caplog.at_level(logging.WARNING):
+        p.registry.add(duplicate)
+
+    assert p.registry.get_all() == [rec]
+    assert p.registry.get_all()[0] is rec
+    assert "Tried adding already registered record!" in caplog.text
+
+
+def test_add_hashes_once_per_record(project_with_sources, monkeypatch):
+    """add must not re-hash every stored record (issue #8 perf regression)."""
+    p = project_with_sources
+    original_get_hash = Record.get_hash
+    calls = 0
+
+    def counting_get_hash(self):
+        nonlocal calls
+        calls += 1
+        return original_get_hash(self)
+
+    monkeypatch.setattr(Record, "get_hash", counting_get_hash)
+
+    n = 10
+    for i in range(n):
+        p.registry.add(
+            Record(
+                data=_mcs_data(),
+                meta=_mcs_meta(organelle_id=f"mito_{i:04d}"),
+                project=p,
+            )
+        )
+
+    assert len(p.registry.get_all()) == n
+    assert calls <= 2 * n
+
+
+def test_different_metadata_records_coexist(project_with_sources):
+    """Records with different identities are both registered and indexed."""
+    p = project_with_sources
+    rec_a = Record(
+        data=_mcs_data(), meta=_mcs_meta(organelle_id="mito_0001"), project=p
+    )
+    rec_b = Record(
+        data=_mcs_data(), meta=_mcs_meta(organelle_id="mito_0002"), project=p
+    )
+
+    p.registry.add(rec_a)
+    p.registry.add(rec_b)
+
+    assert rec_a.get_hash() != rec_b.get_hash()
+    assert p.registry.get_all() == [rec_a, rec_b]
+    assert p.registry.get_by_organelle("mito_0001") == [rec_a]
+    assert p.registry.get_by_organelle("mito_0002") == [rec_b]
 
 
 def test_get_hash_is_stable_hex(project_with_sources):

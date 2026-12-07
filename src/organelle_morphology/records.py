@@ -63,6 +63,16 @@ def array_safe_eq(a, b) -> bool:
         return True
     if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
         return a.shape == b.shape and (a == b).all()
+    # Lists become tuples when records round-trip through YAML
+    # (``numpy_to_python`` normalizes them that way), so compare sequences
+    # element-wise rather than letting list != tuple decide.
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            return False
+        results = [array_safe_eq(a_item, b_item) for a_item, b_item in zip(a, b)]
+        if any(result is NotImplemented for result in results):
+            return False
+        return all(results)
     try:
         return a == b
     except TypeError:
@@ -169,6 +179,15 @@ AnyPropertyBlock = TypeVar("AnyPropertyBlock", bound=PropertyBlock)
 class Record:
     """Record class to collect statistical data together with metadata
     throughout the project.
+
+    A record has two distinct relations:
+
+    - **Identity** (:meth:`get_hash`) covers ``name`` and the metadata only
+      (``meta``, ``meta_project``, ``meta_sources``). It is the on-disk
+      filename key, so a re-run with the same identity overwrites the same
+      file.
+    - **Equality** (``==``) compares the full content, including ``data``, so
+      two records with the same identity but different data are not equal.
 
     Args:
         data: Data
@@ -307,8 +326,9 @@ class Record:
 
         Covers the identity fields only (``name``, ``meta``, ``meta_project``,
         ``meta_sources``); ``data`` is deliberately excluded so a re-run with the
-        same identity overwrites the same file. Uses sha256 over canonical
-        sorted-key YAML instead of the salted built-in ``hash()``.
+        same identity overwrites the same file. This is *identity*, not
+        equality: see :meth:`__eq__`, which also compares ``data``. Uses sha256
+        over canonical sorted-key YAML instead of the salted built-in ``hash()``.
         """
         identity = {
             "name": self.name,
@@ -320,22 +340,21 @@ class Record:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def __eq__(self, value: object, /) -> bool:
-        if name := getattr(value, "name", None):
-            if name != self.name:
-                return False
-        if meta := getattr(value, "meta", None):
-            if meta != self.meta:
-                return False
-        if proj := getattr(value, "meta_project", None):
-            if proj != self.meta_project:
-                return False
-        if sources := getattr(value, "meta_sources", None):
-            if sources != self.meta_sources:
-                return False
-        # if data := getattr(value, "data"):
-        #     if data != self.data:
-        #         return False
-        return True
+        if not isinstance(value, Record):
+            return NotImplemented
+        if (
+            self.name != value.name
+            or self.meta != value.meta
+            or self.meta_project != value.meta_project
+            or self.meta_sources != value.meta_sources
+        ):
+            return False
+        data_equal = dc_eq(self.data, value.data)
+        # dc_eq signals different data classes with NotImplemented; never treat
+        # that as equality.
+        if data_equal is NotImplemented:
+            return False
+        return bool(data_equal)
 
 
 class RecordRegistry:
@@ -352,10 +371,34 @@ class RecordRegistry:
         self._all_records: List[Record] = []
         self._records_by_type: dict[str, List[Record]] = defaultdict(list)
         self._records_by_id: dict[str, List[Record]] = defaultdict(list)
+        self._records_by_identity: dict[str, Record] = {}
+
+    @staticmethod
+    def _identity_key(record: Record) -> Optional[str]:
+        """Return the record's filename identity, or None if it has none.
+
+        Metadata that cannot be serialized (for example mock sentinels in
+        tests) cannot produce a stable digest either, so such a record falls
+        back to equality-only deduplication.
+        """
+        try:
+            return record.get_hash()
+        except (yaml.representer.RepresenterError, TypeError):
+            return None
 
     def add(self, record: Record) -> None:
         """
         Add a new Record to the registry and index it.
+
+        Registration is keyed by identity (``Record.get_hash``), not by full
+        equality:
+
+        - an equal record (same identity and same data) is left untouched and a
+          warning is logged;
+        - a record with the same identity but different data replaces the
+          existing entry (last write wins, matching ``save_all_to_yaml``); the
+          stale record is unregistered from every index first;
+        - a record with a different identity is appended alongside the others.
         """
 
         assert isinstance(record.meta_sources, Hashable), (
@@ -364,9 +407,25 @@ class RecordRegistry:
         assert isinstance(record.meta_project, Hashable), (
             "project meta must be hashable!"
         )
-        if record in self._all_records:
-            self.logger.warning("Tried adding already registered record!")
-            return
+
+        identity = self._identity_key(record)
+        if identity is None:
+            # Unserialisable metadata has no identity key; fall back to a full
+            # equality scan for deduplication and leave it out of the index.
+            if any(existing == record for existing in self._all_records):
+                self.logger.warning("Tried adding already registered record!")
+                return
+        else:
+            existing = self._records_by_identity.get(identity)
+            if existing is not None:
+                if existing == record:
+                    self.logger.warning("Tried adding already registered record!")
+                    return
+                self.logger.info(
+                    "Replacing stale data for record %s with the same identity.",
+                    record.name,
+                )
+                self.clear_record(existing)
 
         self._all_records.append(record)
 
@@ -377,6 +436,9 @@ class RecordRegistry:
         # Index by organelle ID if available in the metadata
         if hasattr(record.meta, "organelle_id") and record.meta.organelle_id:
             self._records_by_id[record.meta.organelle_id].append(record)
+
+        if identity is not None:
+            self._records_by_identity[identity] = record
 
     def get_all(self) -> List[Record]:
         """Return all stored records."""
@@ -397,14 +459,20 @@ class RecordRegistry:
             self._records_by_type[type(record.data).__name__].remove(record)
             if hasattr(record.meta, "organelle_id") and record.meta.organelle_id:
                 self._records_by_id[record.meta.organelle_id].remove(record)
+            identity = self._identity_key(record)
+            indexed = self._records_by_identity.get(identity)
+            if indexed is not None and indexed == record:
+                del self._records_by_identity[identity]
         except ValueError:
-            self.logger.warning(f"Could not unregister record {record.name}")
+            name = getattr(record, "name", record)
+            self.logger.warning(f"Could not unregister record {name}")
 
     def clear(self) -> None:
         """Wipes all records from the registry."""
         self._all_records.clear()
         self._records_by_type.clear()
         self._records_by_id.clear()
+        self._records_by_identity.clear()
         self.logger.debug("Record registry cleared.")
 
     def summary(self) -> dict[str, int]:
@@ -472,8 +540,7 @@ class RecordRegistry:
         if rejected:
             details = "; ".join(f"{file}: {error}" for file, error in rejected)
             logger.warning(
-                "Rejected %d record file(s) with a missing or unsupported "
-                "schema: %s",
+                "Rejected %d record file(s) with a missing or unsupported schema: %s",
                 len(rejected),
                 details,
             )
