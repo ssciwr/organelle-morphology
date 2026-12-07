@@ -106,7 +106,7 @@ def _source_cache_name(cs: dict) -> str:
 @dataclass(frozen=True)
 class SkeletonMetaData(PropertyBlock):
     organelle_id: str
-    method: Literal["wavefront", "vertex_cluster"]
+    method: Literal["wavefront", "vertex_clusters"]
     theta: float
     path_sample_dist: float
     waves: Optional[int] = None
@@ -1203,9 +1203,12 @@ class DataSource:
             result = [None, ""]
             try:
                 fixed_mesh = sk.pre.fix_mesh(mesh)
-            except IndexError as e:
+            except Exception as e:
+                # A single malformed mesh must not abort the whole batch: fall
+                # back to the unrepaired mesh and let skeletonization try.
                 result[1] += (
-                    f"Could not fix mesh in skeleton generation for {label} with error {e}"
+                    f"Could not fix mesh in skeleton generation for {label} "
+                    f"with error {e}. "
                 )
                 fixed_mesh = mesh
 
@@ -1250,7 +1253,11 @@ class DataSource:
                 )
 
                 # reset skeleton info for new calculation
-                skeleton_info = SkeletonData(**get_skeleton_info(skel))
+                skeleton_info = get_skeleton_info(skel)
+                if not skeleton_info:
+                    result[1] += f"No graph information for skeleton {label}"
+                    return result
+                skeleton_info = SkeletonData(**skeleton_info)
                 result[1] += f"Generated skeleton for {label}"
                 result[0] = (skel, skeleton_info, sampled_skeleton, label)
 
