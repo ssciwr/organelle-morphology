@@ -1,19 +1,22 @@
+import dask.array as da
+import networkx
+import numpy as np
+import pytest
 import trimesh
 from dask.delayed import delayed
+
 from organelle_morphology.util import (
     block_to_coords,
     color_delayed_trimesh_faces,
     color_delayed_trimesh_patches,
     get_neighboring_chunks,
+    get_skeleton_info,
     measure_gaussian_curvature_delayed,
     merge_mesh_dict_values,
     merge_meshes,
     reset_color_delayed,
     simplify_mesh,
 )
-import numpy as np
-import dask.array as da
-import pytest
 
 from .mesh_asserts import assert_watertight
 
@@ -447,3 +450,60 @@ def test_tiny_patches_are_not_painted():
     ).compute()
     face_colors = np.asarray(colored.visual.face_colors)
     np.testing.assert_array_equal(face_colors[0], [100, 100, 100, 255])
+
+
+class _FakeSkeleton:
+    """Minimal skeleton exposing what ``get_skeleton_info`` reads."""
+
+    def __init__(self, graph, radius=None):
+        self._graph = graph
+        self._radius = np.asarray([] if radius is None else radius, dtype=float)
+
+    def get_graph(self):
+        return self._graph
+
+    @property
+    def radius(self):
+        return self._radius
+
+
+def _weighted_graph(edges):
+    graph = networkx.DiGraph()
+    for parent, child, weight in edges:
+        graph.add_edge(parent, child, weight=weight)
+    return graph
+
+
+def test_get_skeleton_info_empty_graph_returns_empty_dict():
+    info = get_skeleton_info(_FakeSkeleton(networkx.DiGraph()))
+    assert info == {}
+
+
+def test_get_skeleton_info_uses_all_radii():
+    """Regression: the mean must cover every node, not just ``radius[0]``."""
+    graph = _weighted_graph([(0, 1, 2.0), (1, 2, 4.0)])
+    info = get_skeleton_info(_FakeSkeleton(graph, radius=[1.0, 2.0, 6.0]))
+
+    assert info["num_nodes"] == 3
+    assert info["num_branch_points"] == 0
+    assert info["end_points"] == 2
+    assert info["total_length"] == pytest.approx(6.0)
+    assert info["longest_path"] == pytest.approx(6.0)
+    assert info["mean_length"] == pytest.approx(3.0)
+    assert info["std_length"] == pytest.approx(1.0)
+    assert info["mean_radius"] == pytest.approx(3.0)
+    assert info["std_radius"] == pytest.approx(np.std([1.0, 2.0, 6.0]))
+
+
+def test_get_skeleton_info_single_node_has_zero_lengths():
+    graph = networkx.DiGraph()
+    graph.add_node(0)
+    info = get_skeleton_info(_FakeSkeleton(graph, radius=[2.5]))
+
+    assert info["num_nodes"] == 1
+    assert info["total_length"] == 0.0
+    assert info["longest_path"] == 0.0
+    assert info["mean_length"] == 0.0
+    assert info["std_length"] == 0.0
+    assert info["mean_radius"] == pytest.approx(2.5)
+    assert info["std_radius"] == pytest.approx(0.0)
