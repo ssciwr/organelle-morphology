@@ -37,6 +37,7 @@ dependencies = [
   # "zmesh",
   # "ipython>=9.14.1",
   # "numba>=0.65",
+  # "wigglystuff",
 ]
 [project.scripts]
 om_init_hpc = "organelle_morphology.cli.hpc_init:main"

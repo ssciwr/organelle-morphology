@@ -20,6 +20,7 @@ dependencies:
   - rich
   - scipy
   - scikit-image
+  - wigglystuff
   - z5py
   - zensical
   - mkdocstrings-python

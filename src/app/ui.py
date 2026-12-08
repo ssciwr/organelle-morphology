@@ -1,6 +1,6 @@
 import marimo
 
-__generated_with = "0.26.0"
+__generated_with = "0.26.1"
 app = marimo.App(
     width="medium",
     app_title="Organelle Morphology",
@@ -25,6 +25,7 @@ with app.setup:
     from organelle_morphology.skeleton_analysis import Skeleton_Analysis
     from organelle_morphology.curvature_analysis import CurvatureAnalysis
     from collections import defaultdict
+    from wigglystuff import ColorPicker
     import webbrowser
 
 
@@ -298,6 +299,9 @@ def _(change_settings_button, project, sources):
     mcs_max_ui = mo.ui.number(label="Max dist", value=0.1, step=0.001)
     mcs_filter_1_ui = mo.ui.text(value="*", label="Filter 1")
     mcs_filter_2_ui = mo.ui.text(value="*", label="Filter 2")
+    mcs_background_ui = mo.ui.dropdown(
+        options=["type", "grey"], value="type", label="MCS background"
+    )
 
     color_volume_ui = mo.ui.number(label="Min volume", value=0.0, step=0.00001, start=0)
 
@@ -349,6 +353,7 @@ def _(change_settings_button, project, sources):
                 f"{mcs_min_ui}[$um$]<br>{mcs_max_ui}[$um$]<br>"
                 f"{mcs_filter_1_ui}<br>{mcs_filter_2_ui}"
             ),
+            mcs_background_ui,
             mo.md(
                 f"Show helper box {box_dict['box_checkbox']}<br>"
                 f" * {box_dict['lower_x']}[%]<br>"
@@ -380,6 +385,7 @@ def _(change_settings_button, project, sources):
         curvature_check,
         highlight_filter,
         log_check,
+        mcs_background_ui,
         mcs_checkbox,
         mcs_filter_1_ui,
         mcs_filter_2_ui,
@@ -406,6 +412,7 @@ def show_mesh(
     curvature_check,
     highlight_filter,
     log_check,
+    mcs_background_ui,
     mcs_checkbox,
     mcs_filter_1_ui,
     mcs_filter_2_ui,
@@ -467,6 +474,7 @@ def show_mesh(
         mcs_max=mcs_max,
         mcs_ids_filter_1=mcs_filter_1_ui.value,
         mcs_ids_filter_2=mcs_filter_2_ui.value,
+        mcs_background=mcs_background_ui.value,
         rot_axis=mesh_rot_axis_ui.value,
         rot_angle=mesh_rot_angle_ui.value,
         volume=color_volume_ui.value,
@@ -1664,6 +1672,72 @@ def ca_record_control(ca, record_counts):
             ca_clean_own_button,
         ]
     )
+
+
+@app.cell
+def _():
+    return
+
+
+@app.cell
+def type_color_controls():
+    apply_type_colors_button = mo.ui.run_button(label="Apply type colors")
+    reset_type_colors_button = mo.ui.run_button(label="Reset type colors", kind="warn")
+    return apply_type_colors_button, reset_type_colors_button
+
+
+@app.cell
+def type_color_pickers(project, reset_type_colors_button, sources):
+    mo.stop(len(sources) < 1, "Add a source first!")
+
+    # A run_button's value is True for exactly one reactive run. Reset the
+    # stored colors before building the pickers, so they render the defaults
+    # instead of their previous widget values.
+    if reset_type_colors_button.value:
+        project.reset_org_type_colors()
+
+    organelle_types = sorted({source.org_name for source in project.sources.values()})
+    type_color_pickers = {
+        organelle_type: mo.ui.anywidget(
+            ColorPicker(color=project.get_org_type_color(organelle_type))
+        )
+        for organelle_type in organelle_types
+    }
+
+    mo.vstack(
+        [
+            mo.md("## Organelle Type Colors"),
+            mo.md(
+                "Edit the color for each loaded organelle type, then click "
+                "**Apply** to save it to `org_type_colors.json`."
+            ),
+            *[
+                mo.hstack(
+                    [
+                        mo.md(f"**{organelle_type}**"),
+                        type_color_pickers[organelle_type],
+                    ],
+                    justify="start",
+                )
+                for organelle_type in organelle_types
+            ],
+        ]
+    )
+    return (type_color_pickers,)
+
+
+@app.cell
+def _(apply_type_colors_button, reset_type_colors_button):
+    mo.hstack([apply_type_colors_button, reset_type_colors_button], justify="start")
+
+
+@app.cell
+def apply_type_colors(apply_type_colors_button, project, type_color_pickers):
+    mo.stop(not apply_type_colors_button.value, "")
+    for organelle_type, picker in type_color_pickers.items():
+        print(organelle_type, picker.value["color"])
+        project.set_org_type_color(organelle_type, picker.value["color"])
+    mo.md("Type colors saved.")
 
 
 @app.cell

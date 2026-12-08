@@ -47,3 +47,20 @@ Truncation of a source volume to a fractional bounding box. Organelle meshes
 are cut open at the clip planes — no cap faces are created — so the cut rim is
 artificial surface, not membrane.
 _Avoid_: "cropping"
+
+**Organelle type**:
+The shared kind of an organelle, named by its source (e.g. `mito`, `er`);
+every organelle instance belongs to exactly one type. Type colors can
+be configured per this key.
+_Avoid_: "organelle class", "organelle kind", "species"
+
+**Organelle instance**:
+One individual organelle of a given organelle type. A type may have many
+instances.
+_Avoid_: "organelle" (when the type is meant), "object"
+
+**Type color**:
+The display color shared by every organelle instance of one organelle type.
+It is independent of the data-derived colors used for MCS patches, curvature
+or volume, and of coloring instances individually.
+_Avoid_: "organelle color", "fixed color", "default color", "instance color"

@@ -47,12 +47,31 @@ class Disk_Store:
     def __len__(self):
         return len(list(self.path.iterdir()))
 
+    def _unlink_with_retry(
+        self, path: Path, attempts: int = 20, delay: float = 0.1
+    ) -> None:
+        """Unlink a cache file, retrying briefly while it is still locked.
+
+        Windows refuses to delete files that are still open by another process
+        (``WinError 32``). Persisted mesh loads can still be running on dask
+        workers when the cache is cleared, so give them a moment to finish.
+        """
+        for attempt in range(attempts):
+            try:
+                path.unlink()
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                logger.debug(f"Retrying unlink of locked cache file: {path}")
+                time.sleep(delay)
+
     def __delitem__(self, key):
-        (self.path / str(key)).unlink()
+        self._unlink_with_retry(self.path / str(key))
 
     def clear(self):
         for f in self.path.iterdir():
-            f.unlink()
+            self._unlink_with_retry(f)
         if self.path.exists():
             logger.debug(f"Removing cachedir: {self.path}")
             self.path.rmdir()
@@ -170,24 +189,30 @@ def to_rgba(color) -> np.ndarray:
     """Coerce one color to a ``uint8`` RGBA row.
 
     Accepts RGB or RGBA, either as 0-255 integers or as 0-1 floats (e.g. a
-    matplotlib colormap entry). An RGB color gets an opaque alpha channel.
-    Explicit ``uint8`` conversion is required because trimesh reads float
-    colors through its ``face_colors`` setter as 0-1 values, which would turn
-    an RGB 0-255 triple into a clipped white.
+    matplotlib colormap entry), and CSS-style strings such as ``"#1f77b4"``
+    or ``"red"``. An RGB color gets an opaque alpha channel. Explicit
+    ``uint8`` conversion is required because trimesh reads float colors
+    through its ``face_colors`` setter as 0-1 values, which would turn an RGB
+    0-255 triple into a clipped white.
 
     Args:
-        color: A single color, length 3 or 4.
+        color: A single color, length 3 or 4, or a color string.
 
     Returns:
         np.ndarray: ``(4,)`` array of ``uint8``.
     """
+    if isinstance(color, str):
+        rgba = np.asarray(mpl.colors.to_rgba(color), dtype=np.float64)
+        return np.clip(np.rint(rgba * 255.0), 0, 255).astype(np.uint8)
     arr = np.asarray(color, dtype=np.float64).reshape(-1)
-    if arr.size == 3:
-        arr = np.append(arr, 255.0)
-    if arr.size != 4:
+    if arr.size not in (3, 4):
         raise ValueError(f"Expected an RGB or RGBA color, got {arr.size} values")
+    # Decide the scale before appending alpha: a 255 alpha would otherwise
+    # make a 0-1 triplet look like a 0-255 color.
     if arr.max(initial=0.0) <= 1.0:
         arr = arr * 255.0
+    if arr.size == 3:
+        arr = np.append(arr, 255.0)
     return np.clip(np.rint(arr), 0, 255).astype(np.uint8)
 
 
@@ -212,16 +237,17 @@ def to_rgba_array(colors) -> np.ndarray:
 
 
 @delayed
-def reset_color_delayed(tmesh):
-    """Copy ``tmesh`` and paint all its faces with the neutral background color.
+def reset_color_delayed(tmesh, color=None):
+    """Copy ``tmesh`` and paint all its faces with one color.
 
-    Face colors (not vertex colors) are used so that per-patch colors stay
-    crisp: vertex colors are interpolated across triangles, which smears a
-    patch into its non-member neighbours.
+    The default is the neutral background color. Face colors (not vertex
+    colors) are used so that per-patch colors stay crisp: vertex colors are
+    interpolated across triangles, which smears a patch into its non-member
+    neighbours.
     """
     tmesh = tmesh.copy()
     face_colors = np.empty((len(tmesh.faces), 4), dtype=np.uint8)
-    face_colors[:] = BACKGROUND_RGBA
+    face_colors[:] = BACKGROUND_RGBA if color is None else to_rgba(color)
     tmesh.visual.face_colors = face_colors
     return tmesh
 
@@ -453,16 +479,17 @@ def color_delayed_trimesh_rgba(
 
 
 @delayed
-def color_delayed_trimesh(tmesh: Trimesh, color: int, transp: bool) -> Trimesh:
+def color_delayed_trimesh(tmesh: Trimesh, color, transp: bool) -> Trimesh:
     """
     Apply color and transparency to a copy of a trimesh.
 
     Args:
         tmesh (Trimesh): The trimesh to color. Not modified.
-        color (int): The color scheme to apply. If 1, a random color
-            per mesh is used. If 2, viridis colormap is used.
-            If less than 0, tab20 colormap is used with the
-            absolute value as index.
+        color: The color scheme to apply. If 1, a random color per mesh is
+            used. If 2, viridis colormap is used. If less than 0, tab20
+            colormap is used with the absolute value as index. Any other
+            value (hex string, RGB/RGBA sequence) is used as an explicit
+            face color.
         transp (bool): If True, sets face colors' alpha channel to 100.
 
     Returns:
@@ -470,20 +497,23 @@ def color_delayed_trimesh(tmesh: Trimesh, color: int, transp: bool) -> Trimesh:
     """
     tmesh = tmesh.copy()
     if color:
-        if color == 1:
-            face_colors = to_rgba_array(
-                np.tile(trimesh.visual.random_color(), (len(tmesh.faces), 1))
-            )
-        elif color == 2:
-            viridis = mpl.colormaps.get("viridis")
-            face_colors = to_rgba_array(viridis.resampled(len(tmesh.faces)).colors)
-        elif color < 0:
-            cm = mpl.colormaps.get("tab20")
-            face_colors = to_rgba_array(
-                np.tile(cm.colors[-color % 20], (len(tmesh.faces), 1))
-            )
+        if isinstance(color, (int, np.integer)):
+            if color == 1:
+                face_colors = to_rgba_array(
+                    np.tile(trimesh.visual.random_color(), (len(tmesh.faces), 1))
+                )
+            elif color == 2:
+                viridis = mpl.colormaps.get("viridis")
+                face_colors = to_rgba_array(viridis.resampled(len(tmesh.faces)).colors)
+            elif color < 0:
+                cm = mpl.colormaps.get("tab20")
+                face_colors = to_rgba_array(
+                    np.tile(cm.colors[-color % 20], (len(tmesh.faces), 1))
+                )
+            else:
+                face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
         else:
-            face_colors = np.array(tmesh.visual.face_colors, dtype=np.uint8)
+            face_colors = np.tile(to_rgba(color), (len(tmesh.faces), 1))
         if transp:
             face_colors[:, 3] = 100
         tmesh.visual.face_colors = face_colors
@@ -780,7 +810,7 @@ def get_skeleton_info(skeleton) -> dict:
 
 def merge_meshes(
     meshes: Iterable[Delayed],
-    color: Optional[int] = None,
+    color=None,
     transp=False,
     resolution: Optional[Iterable[float]] = None,
     weld: bool = True,
@@ -791,6 +821,9 @@ def merge_meshes(
     meeting at a shared seam are connected correctly. If the voxel size
     (`resolution`, micrometers per voxel, per axis) is given, welding is
     done in voxel units (see `_weld_fragments`), otherwise exactly.
+
+    ``color`` follows :func:`color_delayed_trimesh`: an integer scheme, or an
+    explicit hex/RGB(A) value applied to every mesh.
 
     Welding ignores colors and keeps the first of a group of coincident
     vertices, so it must be disabled (``weld=False``) for display scenes that

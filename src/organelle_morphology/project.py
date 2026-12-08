@@ -22,7 +22,15 @@ from organelle_morphology.distance_calculations import (
 from organelle_morphology.organelle import Organelle
 from organelle_morphology.records import PropertyBlock, RecordRegistry
 from organelle_morphology.source import DataSource
+from organelle_morphology.type_colors import (
+    TYPE_COLOR_FILE,
+    default_type_color,
+    load_type_colors,
+    normalize_type_color,
+    save_type_colors,
+)
 from organelle_morphology.util import (
+    BACKGROUND_RGBA,
     Cache,
     color_delayed_trimesh,
     color_delayed_trimesh_vertices,
@@ -85,6 +93,11 @@ class Project:
         self._simplify = 0.5
 
         self.path.mkdir(exist_ok=True)
+
+        # Persisted per-type display colors. Missing entries fall back to the
+        # deterministic default; types are materialised when their source is
+        # added (see `add_source`).
+        self._org_type_colors = load_type_colors(self.path / TYPE_COLOR_FILE)
 
         log_file = self.path / "om2.log"
         setup_logging(loglevel or "INFO", log_file)
@@ -290,6 +303,57 @@ class Project:
 
         self._simplify = simplify
 
+    def get_org_type_color(self, organelle_type: str) -> str:
+        """Return the display color of one organelle type as lowercase hex.
+
+        Types without a persisted entry fall back to their deterministic
+        default; the fallback is not written until the type is materialised
+        or explicitly set.
+
+        Args:
+            organelle_type: The type key, e.g. ``"mito"``.
+
+        Returns:
+            str: A ``#rrggbb`` color.
+        """
+        if (color := self._org_type_colors.get(organelle_type)) is not None:
+            return color
+        return default_type_color(organelle_type)
+
+    def set_org_type_color(self, organelle_type: str, color) -> str:
+        """Set and persist the display color of one organelle type.
+
+        Args:
+            organelle_type: The type key, e.g. ``"mito"``.
+            color: A hex string or an RGB/RGBA sequence, in 0-255 or 0-1
+                values. Alpha is discarded.
+
+        Returns:
+            str: The normalized lowercase ``#rrggbb`` color that was stored.
+
+        Raises:
+            ValueError: If ``color`` cannot be parsed.
+        """
+        normalized = normalize_type_color(color)
+        self._org_type_colors[organelle_type] = normalized
+        save_type_colors(self.path / TYPE_COLOR_FILE, self._org_type_colors)
+        return normalized
+
+    def reset_org_type_colors(self) -> dict[str, str]:
+        """Recreate the type color file from defaults for loaded types.
+
+        Entries for types that are no longer present in the project are
+        dropped. Every loaded type ends up materialised, so the file remains
+        the editable source of truth.
+
+        Returns:
+            dict[str, str]: The new type-to-hex mapping.
+        """
+        types = sorted({source.org_name for source in self.sources.values()})
+        self._org_type_colors = {t: default_type_color(t) for t in types}
+        save_type_colors(self.path / TYPE_COLOR_FILE, self._org_type_colors)
+        return dict(self._org_type_colors)
+
     def add_source(
         self,
         xml_path: Path | str,
@@ -352,6 +416,14 @@ class Project:
                 f"{source_obj.metadata.levels}"
             )
         self.sources[xml_path.stem] = source_obj
+
+        # Materialise the default color the first time this project meets an
+        # organelle type, so the color file is the single editable source of
+        # truth from then on. Existing entries are never overwritten.
+        if source_obj.org_name not in self._org_type_colors:
+            self.set_org_type_color(
+                source_obj.org_name, default_type_color(source_obj.org_name)
+            )
 
         # Project-level caches (the distance matrix and its cache directory)
         # depend on the set of sources; without this, organelles from the new
@@ -459,6 +531,7 @@ class Project:
         volume: Optional[float] = None,
         export: Optional[str] = None,
         opacity: float = 1.0,
+        mcs_background: str = "type",
     ):
         """Display organelles in the project.
 
@@ -514,6 +587,11 @@ class Project:
                 Defaults to None.
             opacity: Float between 0.0 and 1.0 to set mesh transparency.
                 Defaults to 1.0 (fully opaque).
+            mcs_background: Background of the MCS view. ``"type"`` paints
+                unpatched surfaces with their organelle's type color, so the
+                patches are read against the organelle they belong to.
+                ``"grey"`` keeps the neutral background and colors only the
+                patches. Defaults to ``"type"``.
 
         Returns:
             trimesh.Scene: The rendered scene containing all visualization elements.
@@ -522,9 +600,11 @@ class Project:
         if len(orgs) == 0:
             self.logger.warning(f"Selection {ids} does not match any organelles!")
             return
+        if mcs_background not in ("type", "grey"):
+            raise ValueError(
+                f"mcs_background must be 'type' or 'grey', got {mcs_background!r}"
+            )
         source = orgs[0].source
-
-        o_types = {o.id.split("_")[0] for o in orgs}
 
         transp = False
         if skeleton:
@@ -550,10 +630,16 @@ class Project:
             meshes = []
             non_mcs_meshes = []
             for org in orgs:
-                if org.id in mcs_orgs:
-                    meshes.append(org.get_mesh_mcs_colored(mcs_label))
+                if mcs_background == "type":
+                    background = self.get_org_type_color(org.organelle_type)
                 else:
-                    non_mcs_meshes.append(reset_color_delayed(org.mesh))
+                    background = BACKGROUND_RGBA
+                if org.id in mcs_orgs:
+                    meshes.append(
+                        org.get_mesh_mcs_colored(mcs_label, background_color=background)
+                    )
+                else:
+                    non_mcs_meshes.append(reset_color_delayed(org.mesh, background))
             meshes.append(
                 merge_meshes(non_mcs_meshes, color=0, transp=transp, weld=False)
             )
@@ -640,16 +726,22 @@ class Project:
                 mmesh = merge_meshes([o.mesh for o in orgs], color=1)
 
             else:  # No highlight
-                if len(o_types) <= 1:
-                    mmesh = merge_meshes([o.mesh for o in orgs], color=1, transp=transp)
-                else:
-                    meshes = []
-                    for i, ot in enumerate(o_types):
-                        ot_meshes = [o.mesh for o in orgs if ot in o.id]
-                        meshes.append(
-                            merge_meshes(ot_meshes, color=-(i + 1), transp=transp)
-                        )
-                    mmesh = merge_meshes(meshes, color=0)
+                # One color per organelle type, shared by every instance.
+                by_type: dict[str, list[Organelle]] = defaultdict(list)
+                for org in orgs:
+                    by_type[org.organelle_type].append(org)
+                # weld=False: coincident vertices of touching organelles must
+                # not merge, or one type would inherit the other's color.
+                meshes = [
+                    merge_meshes(
+                        [o.mesh for o in by_type[organelle_type]],
+                        color=self.get_org_type_color(organelle_type),
+                        transp=transp,
+                        weld=False,
+                    )
+                    for organelle_type in sorted(by_type)
+                ]
+                mmesh = merge_meshes(meshes, color=0, weld=False)
             to_show = [mmesh.compute()]
 
         if skeleton:
