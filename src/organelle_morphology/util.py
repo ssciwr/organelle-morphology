@@ -47,12 +47,31 @@ class Disk_Store:
     def __len__(self):
         return len(list(self.path.iterdir()))
 
+    def _unlink_with_retry(
+        self, path: Path, attempts: int = 20, delay: float = 0.1
+    ) -> None:
+        """Unlink a cache file, retrying briefly while it is still locked.
+
+        Windows refuses to delete files that are still open by another process
+        (``WinError 32``). Persisted mesh loads can still be running on dask
+        workers when the cache is cleared, so give them a moment to finish.
+        """
+        for attempt in range(attempts):
+            try:
+                path.unlink()
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                logger.debug(f"Retrying unlink of locked cache file: {path}")
+                time.sleep(delay)
+
     def __delitem__(self, key):
-        (self.path / str(key)).unlink()
+        self._unlink_with_retry(self.path / str(key))
 
     def clear(self):
         for f in self.path.iterdir():
-            f.unlink()
+            self._unlink_with_retry(f)
         if self.path.exists():
             logger.debug(f"Removing cachedir: {self.path}")
             self.path.rmdir()

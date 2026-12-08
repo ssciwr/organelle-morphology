@@ -1007,6 +1007,14 @@ class DataSource:
         sources = getattr(project, "sources", {})
         if project is not None and sources.get(self.xml_path.stem) is self:
             project.invalidate_mcs_results()
+        # Cached meshes are loaded with persist() and may still be running on
+        # the workers. Cancel them before the disk cache is cleared; Windows
+        # cannot unlink files that are still open.
+        if project is not None:
+            client = getattr(project, "client", None)
+            meshes = getattr(self, "_meshes", None)
+            if client is not None and meshes:
+                client.cancel(list(meshes.values()))
         clear_geometry_cache()
         self._basic_geometric_properties = {}
         self._meshes = None
